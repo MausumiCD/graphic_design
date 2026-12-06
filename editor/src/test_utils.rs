@@ -86,7 +86,6 @@ impl EditorTestUtils {
 		if evaluation_errors.is_none() && frontend_messages.contains(&FrontendMessage::UpdateRenderStatus { status: RenderStatus::Error }) {
 			return Err(TestGraphError::Render);
 		}
-		let evaluation_errors = evaluation_errors.filter(|errors| !errors.iter().all(|(error, _)| error.is::<wgpu_executor::NoGpuError>()));
 		if let Some(errors) = evaluation_errors {
 			return Err(TestGraphError::Evaluation(errors));
 		}
@@ -424,6 +423,17 @@ impl EditorTestUtils {
 		self.create_node(node_type, Some((x, y))).await
 	}
 
+	/// Adds an empty subgraph at the grid position, as the graph's New Custom Node button does.
+	pub async fn create_empty_subgraph_at(&mut self, x: i32, y: i32) -> NodeId {
+		let node_id = NodeId::new();
+		self.handle_message(NodeGraphMessage::CreateEmptySubgraph {
+			node_id: Some(node_id),
+			xy: Some((x, y)),
+		})
+		.await;
+		node_id
+	}
+
 	async fn create_node(&mut self, node_type: DefinitionIdentifier, xy: Option<(i32, i32)>) -> NodeId {
 		let node_id = NodeId::new();
 		self.handle_message(NodeGraphMessage::CreateNodeFromContextMenu {
@@ -510,14 +520,18 @@ fn init_test_logger() {
 	});
 }
 
-/// Creates application IO with the GPU executor shared by every test in the process, since creating a device and its pipelines for each test is slow.
+/// The GPU executor shared by every test in the process, since creating a device and its pipelines for each test is slow.
 /// Panics if no adapter is found, since tests render on the GPU like the app does.
-fn gpu_application_io() -> PlatformApplicationIo {
+pub fn gpu_executor() -> <PlatformApplicationIo as ApplicationIo>::Executor {
 	static GPU_EXECUTOR: LazyLock<Option<<PlatformApplicationIo as ApplicationIo>::Executor>> = LazyLock::new(|| futures::executor::block_on(PlatformApplicationIo::new()).gpu_executor().cloned());
-	let executor = GPU_EXECUTOR.clone().expect(
+	GPU_EXECUTOR.clone().expect(
 		"Editor tests need a GPU adapter. Without a hardware GPU, install Mesa's lavapipe software Vulkan driver and point `VK_ADD_DRIVER_FILES` at its `lvp_icd.<arch>.json` (the Nix dev shell does this).",
-	);
-	PlatformApplicationIo::new_with_executor(executor)
+	)
+}
+
+/// Creates application IO with the GPU executor every test shares (see [`gpu_executor`]).
+fn gpu_application_io() -> PlatformApplicationIo {
+	PlatformApplicationIo::new_with_executor(gpu_executor())
 }
 
 /// Runs `operation`, returning its result along with the errors it logged.

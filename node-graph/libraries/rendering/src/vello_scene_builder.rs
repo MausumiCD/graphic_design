@@ -1,7 +1,12 @@
+use crate::to_peniko::BlendModeExt;
 use glam::{DAffine2, DMat2, DVec2, UVec2};
+use graphene_hash::CacheHash;
+use graphic_types::effect_layers::EffectLayers;
 use graphic_types::effects::EffectCapture;
+use graphic_types::generator::GeneratorPattern;
 use graphic_types::raster_types::{CPU, Raster, Texture};
-use graphic_types::{EffectOperation, Effects};
+use graphic_types::resampling::EffectFrame;
+use graphic_types::{Adjustment, EffectOperation, Effects};
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape, Stroke};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -14,8 +19,18 @@ const SHAPE_TOLERANCE: f64 = 0.1;
 /// The texture size an effects group's area rounds up to a multiple of, so a group moving across renders keeps reusing the same pooled textures.
 const EFFECTS_SIZE_CLASS: u32 = 64;
 
-/// The most pixels an effects group's area renders with, as a multiple of the viewport's, beyond which it renders at a lower resolution to bound its memory.
-const MAX_EFFECTS_AREA_PER_VIEWPORT_AREA: f64 = 4.;
+/// The most pixels an effects group's area, or an image for an SVG, renders with, as a multiple of the viewport's, beyond which it renders at a lower resolution to bound its memory.
+pub(crate) const MAX_EFFECTS_AREA_PER_VIEWPORT_AREA: f64 = 4.;
+
+/// The pixels across and down a generator's tile covers, besides the samples bordering it that let neighboring tiles overlap seamlessly.
+const GENERATOR_TILE_PIXELS: u32 = 256;
+
+/// The samples bordering each side of a generator's tile, and how many of them its neighbor's drawing overlaps.
+const GENERATOR_TILE_BORDER: u32 = 2;
+const GENERATOR_TILE_OVERLAP: u32 = 1;
+
+/// The most tiles one generator draws in a render, past which larger tiles render at a lower resolution, as for a view skewed far along one axis.
+const MAX_GENERATOR_TILES_PER_DRAW: f64 = 256.;
 
 /// Builds a Vello GPU scene of a fixed size, recording the images it draws so the renderer can supply their textures at render time.
 pub struct VelloSceneBuilder<'a> {
@@ -32,6 +47,16 @@ pub struct VelloSceneBuilder<'a> {
 	effects_renderer: Option<&'a mut dyn EffectsRenderer>,
 	/// The coverage the next effects group drawn outputs in place of its result, for an SVG map of it.
 	effect_capture: Option<EffectCapture>,
+	/// How many placed drawings are open, each a backdrop root of its own, like a thumbnail of an atlas.
+	placed_depth: u32,
+	/// How many pixels past the scene's edges the content reading what lies beneath it reads, which a render of the scene grown by as much holds.
+	backdrop_apron: u32,
+	/// Each content drawn so far reading what lies beneath it, as its bounds in the scene and how many pixels past them it reads along each axis, for later content reading through it.
+	backdrop_readers: Vec<(Rect, DVec2)>,
+	/// The widest apron a render of the scene grown for content reading past its edges can have, up to which such content stops the drawing, or 0 to draw everything.
+	largest_apron: u32,
+	/// Whether the scene still draws, rather than only measuring the apron after content reading past its edges stopped it.
+	drawing: bool,
 }
 
 /// Renders the content of a scene's effects groups offscreen and carries out their effects, while the scene is drawn.
@@ -39,20 +64,34 @@ pub trait EffectsRenderer: Send {
 	/// Whether the GPU can carry out effects, without which effects groups draw their content faded by their fill.
 	fn renders_effects(&self) -> bool;
 
-	/// Renders the content `draw` draws, placed by `view`, into a premultiplied texture of `size`, returning a texture of the same size with `effects` carried out on it.
-	/// `effect_to_pixels` places the effects' space on the texture's pixels, and `fill` fades the content but not the shadows and glows cast from it.
-	/// With a `capture`, the texture instead holds that effect's coverage, as black with it in alpha.
-	#[allow(clippy::too_many_arguments)]
+	/// Renders the content `draw` draws, and each of the effects' drawn paints `draw_paint` draws by index, placed by `view` in premultiplied textures of `size`,
+	/// returning one for each of the `layers` that `effects` carried out on it draw, with the mode it blends by.
+	/// `effect_to_pixels` places the effects' space on the texture's pixels, `fill` fades the content but not the shadows and glows cast from it, and `opacity` fades the layers.
+	/// The `frame`, in the texture's pixels, is what effects relative to the content's extent take as their own.
+	/// `backdrop` is what lies beneath, for the effects that read it, with the placement of the textures' pixels in it.
+	/// With a `capture`, the only texture instead holds that effect's coverage, as black with it in alpha.
+	#[expect(clippy::too_many_arguments)]
 	fn render_effects(
 		&mut self,
 		size: UVec2,
 		view: Affine,
 		effects: &Effects,
+		layers: &EffectLayers,
 		fill: f32,
+		opacity: f32,
 		effect_to_pixels: DAffine2,
+		frame: Option<EffectFrame>,
+		backdrop: Option<(&wgpu::Texture, Affine)>,
 		capture: Option<EffectCapture>,
+		draw_paint: &mut dyn FnMut(usize, &mut VelloSceneBuilder),
 		draw: &mut dyn FnMut(&mut VelloSceneBuilder),
-	) -> wgpu::Texture;
+	) -> Vec<(wgpu::Texture, core_types::blending::BlendMode)>;
+
+	/// Renders a `scene` drawn so far, with the `images` it draws, into a premultiplied texture of its size, as the backdrop of what's drawn next.
+	/// `None` if it fails to render.
+	fn render_backdrop(&mut self, _scene: &vello_gpu::Scene, _images: &[SceneImage], _max_texture_size: u32) -> Option<wgpu::Texture> {
+		None
+	}
 }
 
 /// The pixels behind an image the scene draws.
@@ -61,11 +100,14 @@ pub enum SceneImage {
 	/// Straight-alpha RGBA8 pixels in CPU memory, identified by their blob's ID so the renderer uploads them once.
 	Pixels(peniko::ImageData),
 	/// A CPU raster's straight-alpha linear pixels, identified by their buffer's ID so the renderer uploads them once.
-	Raster(Raster<CPU>),
+	/// The adjustments, if any, are carried out on its pixels before they are sampled.
+	Raster { raster: Raster<CPU>, adjustments: Vec<Adjustment> },
 	/// Straight-alpha pixels in a GPU texture.
 	Texture(Texture),
 	/// Premultiplied pixels of an effects group's result, rendered for this scene.
 	Rendered(wgpu::Texture),
+	/// One tile of a generator's pattern, rendered the first time it's drawn.
+	GeneratorTile { pattern: GeneratorPattern, tile: GeneratorTile },
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -74,12 +116,41 @@ enum ImageKey {
 	Raster(u64),
 	Texture(Texture),
 	Rendered(wgpu::Texture),
+	GeneratorTile(GeneratorTile),
+}
+
+/// One tile of a generator's pattern, from a grid in the pattern's space whose tiles span a power of two of units.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct GeneratorTile {
+	/// Identifies the pattern by the hash of its settings.
+	pub pattern: u64,
+	/// The tiles span `2^-level` units, so a tile is about the same number of pixels in view at any zoom.
+	pub level: i32,
+	pub column: i64,
+	pub row: i64,
+}
+
+impl GeneratorTile {
+	/// The samples across and down the tile and its border.
+	pub const SAMPLES: u32 = GENERATOR_TILE_PIXELS + 2 * GENERATOR_TILE_BORDER;
+
+	/// The corner of the tile's samples, including its border, in the pattern's space, and the span of one sample.
+	pub fn corner_and_texel(&self) -> (DVec2, f64) {
+		let span = 2_f64.powi(-self.level);
+		let texel = span / GENERATOR_TILE_PIXELS as f64;
+		(DVec2::new(self.column as f64, self.row as f64) * span - GENERATOR_TILE_BORDER as f64 * texel, texel)
+	}
 }
 
 #[derive(Debug)]
 enum Pushed {
 	Layer,
-	Clip,
+	/// With the path it clips to, given in the scene's space, so it can be pushed again in a scene continuing this one.
+	Clip {
+		path: BezPath,
+		transform: Affine,
+		fill_rule: Fill,
+	},
 }
 
 impl std::fmt::Debug for VelloSceneBuilder<'_> {
@@ -109,6 +180,11 @@ impl<'a> VelloSceneBuilder<'a> {
 			pushed: Vec::new(),
 			effects_renderer: None,
 			effect_capture: None,
+			placed_depth: 0,
+			backdrop_apron: 0,
+			backdrop_readers: Vec::new(),
+			largest_apron: 0,
+			drawing: true,
 		}
 	}
 
@@ -116,6 +192,18 @@ impl<'a> VelloSceneBuilder<'a> {
 	pub fn with_effects_renderer(mut self, renderer: &'a mut dyn EffectsRenderer) -> Self {
 		self.effects_renderer = Some(renderer);
 		self
+	}
+
+	/// Stops drawing at the first content reading what lies beneath it past the scene's edges by at most `largest_apron` pixels, which a render grown by as much draws instead.
+	/// The scene then only measures how far past its edges the rest reads, for that render's apron.
+	pub fn stopping_for_an_apron_up_to(mut self, largest_apron: u32) -> Self {
+		self.largest_apron = largest_apron;
+		self
+	}
+
+	/// Whether the scene drew all its content, rather than stopping at content reading past its edges.
+	pub fn drew_everything(&self) -> bool {
+		self.drawing
 	}
 
 	/// Has the next effects group drawn output the coverage `capture` names in place of its result, leaving the groups drawn within it as they are.
@@ -140,6 +228,11 @@ impl<'a> VelloSceneBuilder<'a> {
 		self.max_texture_size
 	}
 
+	/// How many pixels past the scene's edges the content drawn so far that reads what lies beneath it reads, which the scene doesn't hold.
+	pub fn backdrop_apron(&self) -> u32 {
+		self.backdrop_apron
+	}
+
 	/// The finished Vello GPU scene and the images its external textures stand for, closing whatever layers and clips were left open.
 	pub fn finish(mut self) -> (vello_gpu::Scene, Vec<SceneImage>) {
 		if !self.pushed.is_empty() {
@@ -158,10 +251,13 @@ impl<'a> VelloSceneBuilder<'a> {
 	}
 
 	/// Draws what `draw` draws placed by `placement` within the view, as content with its own document space for its effects' lengths, like each thumbnail of an atlas.
+	/// It's a backdrop root of its own with nothing beneath it to read, as a run of effects drawn into another run's content is.
 	pub fn draw_placed(&mut self, placement: Affine, draw: impl FnOnce(&mut Self)) {
 		let outer_view = self.view;
 		self.view = outer_view * placement;
+		self.placed_depth += 1;
 		draw(self);
+		self.placed_depth -= 1;
 		self.view = outer_view;
 	}
 
@@ -180,6 +276,9 @@ impl<'a> VelloSceneBuilder<'a> {
 
 	/// Like [`Self::fill`] for a path, which it draws without copying.
 	pub fn fill_path<'b>(&mut self, fill_rule: Fill, transform: Affine, brush: impl Into<BrushRef<'b>>, brush_transform: Option<Affine>, path: &BezPath) {
+		if !self.drawing {
+			return;
+		}
 		let Some((paint, paint_to_brush)) = self.paint(brush.into()) else { return };
 		self.scene.set_transform(self.view * transform);
 		self.scene.set_fill_rule(fill_rule);
@@ -190,6 +289,9 @@ impl<'a> VelloSceneBuilder<'a> {
 
 	/// Strokes a shape given in the space of `transform`, with the brush placed by `transform * brush_transform`.
 	pub fn stroke<'b>(&mut self, stroke: &Stroke, transform: Affine, brush: impl Into<BrushRef<'b>>, brush_transform: Option<Affine>, shape: &impl Shape) {
+		if !self.drawing {
+			return;
+		}
 		let Some((paint, paint_to_brush)) = self.paint(brush.into()) else { return };
 		self.scene.set_transform(self.view * transform);
 		self.scene.set_stroke(stroke.clone());
@@ -200,6 +302,9 @@ impl<'a> VelloSceneBuilder<'a> {
 
 	/// Fills the whole scene, which is how content without bounds (like a color or gradient layer) paints, with the brush placed by `brush_transform` in the space of the drawn content.
 	pub fn fill_viewport<'b>(&mut self, brush: impl Into<BrushRef<'b>>, brush_transform: Option<Affine>) {
+		if !self.drawing {
+			return;
+		}
 		let Some((paint, paint_to_brush)) = self.paint(brush.into()) else { return };
 		self.scene.set_transform(Affine::IDENTITY);
 		self.scene.set_paint(paint);
@@ -209,47 +314,111 @@ impl<'a> VelloSceneBuilder<'a> {
 
 	/// Begins an isolated layer clipped to `clip`, given in the space of `transform`. Must be balanced by [`Self::pop_layer`].
 	pub fn push_layer(&mut self, fill_rule: Fill, blend_mode: impl Into<BlendMode>, alpha: f32, transform: Affine, clip: &impl Shape) {
-		self.scene.set_transform(self.view * transform);
-		self.scene.set_fill_rule(fill_rule);
-		self.scene
-			.push_layer(Some(&finite_path(&clip.to_path(SHAPE_TOLERANCE))), Some(blend_mode.into()), Some(alpha), None, None);
+		if self.drawing {
+			self.scene.set_transform(self.view * transform);
+			self.scene.set_fill_rule(fill_rule);
+			self.scene
+				.push_layer(Some(&finite_path(&clip.to_path(SHAPE_TOLERANCE))), Some(blend_mode.into()), Some(alpha), None, None);
+		}
 		self.pushed.push(Pushed::Layer);
 	}
 
 	/// Begins an isolated layer covering the whole scene, for content without bounds. Must be balanced by [`Self::pop_layer`].
 	pub fn push_viewport_layer(&mut self, blend_mode: impl Into<BlendMode>, alpha: f32) {
-		self.scene.push_layer(None, Some(blend_mode.into()), Some(alpha), None, None);
+		if self.drawing {
+			self.scene.push_layer(None, Some(blend_mode.into()), Some(alpha), None, None);
+		}
 		self.pushed.push(Pushed::Layer);
 	}
 
 	/// Clips the content that follows to `clip`, given in the space of `transform`, without isolating it. Must be balanced by [`Self::pop_layer`].
 	pub fn push_clip_layer(&mut self, fill_rule: Fill, transform: Affine, clip: &impl Shape) {
-		self.scene.set_transform(self.view * transform);
-		self.scene.set_fill_rule(fill_rule);
-		self.scene.push_clip_path(&finite_path(&clip.to_path(SHAPE_TOLERANCE)));
-		self.pushed.push(Pushed::Clip);
+		// The path is kept to begin the clip again after a render of the scene so far, copied only if it had to be made finite
+		let path = clip.to_path(SHAPE_TOLERANCE);
+		let finite = match finite_path(&path) {
+			Cow::Owned(finite) => Some(finite),
+			Cow::Borrowed(_) => None,
+		};
+		let (path, transform) = (finite.unwrap_or(path), self.view * transform);
+		if self.drawing {
+			self.scene.set_transform(transform);
+			self.scene.set_fill_rule(fill_rule);
+			self.scene.push_clip_path(&path);
+		}
+		self.pushed.push(Pushed::Clip { path, transform, fill_rule });
 	}
 
 	/// Ends the most recent layer or clip.
 	pub fn pop_layer(&mut self) {
 		match self.pushed.pop() {
-			Some(Pushed::Layer) => self.scene.pop_layer(),
-			Some(Pushed::Clip) => self.scene.pop_clip(),
+			Some(Pushed::Layer) if self.drawing => self.scene.pop_layer(),
+			Some(Pushed::Clip { .. }) if self.drawing => self.scene.pop_clip(),
+			Some(_) => {}
 			None => log::error!("A scene ends a layer or clip it never began"),
 		}
 	}
 
+	/// What's drawn so far, which lies beneath what's drawn next, in a premultiplied texture the size of the scene.
+	/// The scene is rendered so far and continues from an image of that render. `None` where content has nothing beneath it to read, or once the scene stopped drawing.
+	pub fn backdrop(&mut self) -> Option<wgpu::Texture> {
+		if !self.drawing || !self.backdrop_readable() {
+			return None;
+		}
+		let renderer = self.effects_renderer.as_deref_mut()?;
+
+		// The clips end for the render, then begin again in the scene continuing it
+		self.pushed.iter().for_each(|_| self.scene.pop_clip());
+		let rendered = renderer.render_backdrop(&self.scene, &self.images, self.max_texture_size);
+		if rendered.is_some() {
+			self.scene.reset();
+			self.images.clear();
+			self.image_ids.clear();
+		}
+		let backdrop = rendered.inspect(|backdrop| {
+			self.images.push(SceneImage::Rendered(backdrop.clone()));
+			let area = Rect::new(0., 0., backdrop.width() as f64, backdrop.height() as f64);
+			self.scene.set_transform(Affine::IDENTITY);
+			self.scene.set_paint(PaintType::Image(Image {
+				image: ImageSource::external_texture(TextureId(0), TextureRegion::Full, true),
+				sampler: peniko::ImageSampler::new(),
+			}));
+			self.scene.set_paint_transform(Affine::IDENTITY);
+			self.scene.fill_rect(&area);
+		});
+		for pushed in &self.pushed {
+			if let Pushed::Clip { path, transform, fill_rule } = pushed {
+				self.scene.set_transform(*transform);
+				self.scene.set_fill_rule(*fill_rule);
+				self.scene.push_clip_path(path);
+			}
+		}
+
+		backdrop
+	}
+
+	/// Whether content drawn now has what lies beneath it to read, which it hasn't within an isolated layer, where what lies beneath is only the part inside the layer,
+	/// within a placed drawing, where the content lies over nothing of its own, or without a renderer.
+	fn backdrop_readable(&self) -> bool {
+		self.placed_depth == 0 && !self.pushed.iter().any(|pushed| matches!(pushed, Pushed::Layer)) && self.effects_renderer.is_some()
+	}
+
 	/// Draws an image's rectangle of pixels, from the origin to its width and height, placed by `transform`.
 	pub fn draw_image(&mut self, image: &peniko::ImageBrush, transform: Affine) {
+		if !self.drawing {
+			return;
+		}
 		let Some((source, texture_to_image, texture_size)) = self.image_source(SceneImage::Pixels(image.image.clone())) else {
 			return;
 		};
 		self.draw_image_source(source, image.sampler, transform * texture_to_image, texture_size);
 	}
 
-	/// Draws a CPU raster's rectangle of pixels, from the origin to its width and height, placed by `transform`.
-	pub fn draw_raster(&mut self, raster: Raster<CPU>, sampler: peniko::ImageSampler, transform: Affine) {
-		let Some((source, texture_to_image, texture_size)) = self.image_source(SceneImage::Raster(raster)) else {
+	/// Draws a CPU raster's rectangle of pixels with `adjustments` carried out on them, from the origin to its width and height, placed by `transform`.
+	pub fn draw_raster(&mut self, raster: Raster<CPU>, adjustments: Vec<Adjustment>, sampler: peniko::ImageSampler, transform: Affine) {
+		if !self.drawing {
+			return;
+		}
+		let Some((source, texture_to_image, texture_size)) = self.image_source(SceneImage::Raster { raster, adjustments }) else {
 			return;
 		};
 		self.draw_image_source(source, sampler, transform * texture_to_image, texture_size);
@@ -257,30 +426,122 @@ impl<'a> VelloSceneBuilder<'a> {
 
 	/// Draws a GPU texture's rectangle of pixels, from the origin to its width and height, placed by `transform`.
 	pub fn draw_texture(&mut self, texture: Texture, sampler: peniko::ImageSampler, transform: Affine) {
+		if !self.drawing {
+			return;
+		}
 		let Some((source, texture_to_image, texture_size)) = self.image_source(SceneImage::Texture(texture)) else {
 			return;
 		};
 		self.draw_image_source(source, sampler, transform * texture_to_image, texture_size);
 	}
 
-	/// Draws the content `draw` draws with `effects` carried out on it in their `effect_space` (placed in the drawn content's space), given the area it covers in that space, or `None` if unbounded.
-	/// `fill` fades the content but not the shadows and glows cast from it. Rendering a split scene calls `draw` again for each part.
-	pub fn draw_effects(&mut self, effects: &Effects, fill: f32, bounds: Option<Rect>, effect_space: DAffine2, draw: &mut dyn FnMut(&mut VelloSceneBuilder)) {
+	/// Draws a generator's pattern, whose own space `transform` places, across the part of the scene it covers as tiles the renderer makes the first time each is seen.
+	/// The tiles span a power of two of the pattern's units, so a pan reuses them, as does a zoom until the scale nears the next power.
+	pub fn draw_generator(&mut self, pattern: &GeneratorPattern, transform: Affine) {
+		let local_to_device = self.view * transform;
+		let [a, b, c, d, _, _] = local_to_device.as_coeffs();
+		let determinant = a * d - b * c;
+		if !self.drawing || !determinant.is_normal() {
+			return;
+		}
+
+		// The part of the pattern's space in view
+		let viewport = Rect::new(0., 0., self.width() as f64, self.height() as f64);
+		let visible = local_to_device.inverse().transform_rect_bbox(viewport);
+		if visible.width() <= 0. || visible.height() <= 0. {
+			return;
+		}
+
+		// The tile size nearest to a tile's pixels in view, grown if the view would otherwise need too many
+		let pixels_per_unit = determinant.abs().sqrt();
+		let tile_span = |level: i32| 2_f64.powi(-level);
+		let tile_range = |start: f64, end: f64, span: f64| (start / span).floor() as i64..(end / span).ceil() as i64;
+		// Counted in floats, since a lopsided transform can span more tiles than an integer holds
+		let tiles_along = |start: f64, end: f64, span: f64| ((end / span).ceil() - (start / span).floor()).max(0.);
+		let tile_count = |level: i32| {
+			let span = tile_span(level);
+			tiles_along(visible.x0, visible.x1, span) * tiles_along(visible.y0, visible.y1, span)
+		};
+		let mut level = (pixels_per_unit / GENERATOR_TILE_PIXELS as f64).log2().round() as i32;
+		while tile_count(level) > MAX_GENERATOR_TILES_PER_DRAW {
+			level -= 1;
+		}
+		let span = tile_span(level);
+
+		let mut hasher = std::hash::DefaultHasher::new();
+		pattern.cache_hash(&mut hasher);
+		let pattern_hash = std::hash::Hasher::finish(&hasher);
+
+		let (border, overlap) = (GENERATOR_TILE_BORDER as f64, GENERATOR_TILE_OVERLAP as f64);
+		for row in tile_range(visible.y0, visible.y1, span) {
+			for column in tile_range(visible.x0, visible.x1, span) {
+				let tile = GeneratorTile {
+					pattern: pattern_hash,
+					level,
+					column,
+					row,
+				};
+				let id = *self.image_ids.entry(ImageKey::GeneratorTile(tile)).or_insert_with(|| {
+					self.images.push(SceneImage::GeneratorTile { pattern: pattern.clone(), tile });
+					TextureId(self.images.len() as u64 - 1)
+				});
+
+				// Drawn across the tile and part of its border, overlapping its neighbors' identical samples so no seam shows between them
+				let (corner, texel) = tile.corner_and_texel();
+				self.scene.set_transform(local_to_device * Affine::translate((corner.x, corner.y)) * Affine::scale(texel));
+				self.scene.set_paint(PaintType::Image(Image {
+					image: ImageSource::external_texture(id, TextureRegion::Full, true),
+					sampler: peniko::ImageSampler::new(),
+				}));
+				self.scene.set_paint_transform(Affine::IDENTITY);
+				let (start, end) = (border - overlap, border + GENERATOR_TILE_PIXELS as f64 + overlap);
+				self.scene.fill_rect(&Rect::new(start, start, end, end));
+			}
+		}
+	}
+
+	/// Draws the content `draw` draws with `effects` carried out on it in their `effect_space` (placed in the space of the drawn content), within `bounds` in that space (or everywhere for `None`),
+	/// drawing again for each part of a split render. `draw_paint` draws each of the effects' drawn paints by its index among them, and `fill` fades the content but not the shadows and glows cast from it.
+	/// The content blends by `blend_mode` and the effects by their own modes, each faded by `opacity`, onto what lies beneath, or with every effect flattened into the content's image if not `layered`.
+	/// The `frame` places the unit square on the content's bounds in its own space, carried through its transform into the space of the drawn content, for effects relative to the content's extent.
+	/// It comes with how far the content already paints past it in document units (its overhang), as a group's nested effects do, which those effects carry along.
+	#[expect(clippy::too_many_arguments)]
+	pub fn draw_effects(
+		&mut self,
+		effects: &Effects,
+		fill: f32,
+		opacity: f32,
+		blend_mode: core_types::blending::BlendMode,
+		layered: bool,
+		bounds: Option<Rect>,
+		effect_space: DAffine2,
+		frame: Option<(DAffine2, f64)>,
+		draw_paint: &mut dyn FnMut(usize, &mut VelloSceneBuilder),
+		draw: &mut dyn FnMut(&mut VelloSceneBuilder),
+	) {
 		let capture = self.effect_capture.take();
 		let effect_to_device = DAffine2::from_cols_array(&self.view.as_coeffs()) * effect_space;
-		if !self.effects_renderer.as_ref().is_some_and(|renderer| renderer.renders_effects()) || !effect_to_device.matrix2.determinant().is_normal() {
-			self.push_viewport_layer(peniko::Mix::Normal, fill);
+
+		// The effect space is tested alone too, since a tilted view can leave a rounding residue in the product where its own determinant is 0
+		let collapsed = !effect_to_device.matrix2.determinant().is_normal() || !effect_space.matrix2.determinant().is_normal();
+		if !self.effects_renderer.as_ref().is_some_and(|renderer| renderer.renders_effects()) || collapsed {
+			self.push_viewport_layer(peniko::BlendMode::new(blend_mode.to_peniko(), peniko::Compose::SrcOver), opacity * fill);
 			draw(self);
 			self.pop_layer();
 			return;
 		}
+		let layers = EffectLayers::plan(effects, blend_mode, fill, layered);
 
 		// The texture follows the viewport's axes if the effect space only turns and evenly scales, or else its own axes, scaled evenly to keep every direction's detail.
-		// A box blur, which isn't round, turns with its space only along that space's axes.
-		let has_box_blur = effects
-			.operations()
-			.any(|operation| matches!(operation, EffectOperation::Blur { box_blur: true, .. }) && !operation.changes_nothing());
-		let follows_viewport = is_similarity(effect_to_device.matrix2) && (!has_box_blur || is_axis_aligned(effect_to_device.matrix2));
+		// A box blur (of the content or what lies beneath it) or a minimum or maximum, whose square neighborhoods aren't round, turns with its space only along that space's axes.
+		let has_square_kernel = effects.operations().any(|operation| {
+			let square = matches!(
+				operation,
+				EffectOperation::Blur { box_blur: true, .. } | EffectOperation::BackgroundBlur { box_blur: true, .. } | EffectOperation::MinimumMaximum { .. }
+			);
+			square && !operation.changes_nothing()
+		});
+		let follows_viewport = is_similarity(effect_to_device.matrix2) && (!has_square_kernel || is_axis_aligned(effect_to_device.matrix2));
 		let (frame_to_device, lengths_to_frame) = match follows_viewport {
 			true => (DAffine2::IDENTITY, effect_to_device.matrix2),
 			false => {
@@ -290,42 +551,144 @@ impl<'a> VelloSceneBuilder<'a> {
 		};
 		let device_to_frame = frame_to_device.inverse();
 		let document_to_frame = Affine::new(device_to_frame.to_cols_array()) * self.view;
-		let reach = effects.reach() * lengths_to_frame.determinant().abs().sqrt();
 
-		// The content reaching into the viewport, rounded out to whole pixels of the frame
+		// Effects relative to the content's extent paint farther from larger content, measured in their effect space, and others read past what they paint, like a kernel or a mask's feather
+		let (effect_frame, overhang) = (frame.map(|(frame, _)| frame), frame.map_or(0., |(_, overhang)| overhang));
+		let read_beyond_painted = effects.required_reach() - effects.reach();
+		let reach = match bounds {
+			Some(bounds) => effects.run_reach_around(effect_space, [DVec2::new(bounds.x0, bounds.y0), DVec2::new(bounds.x1, bounds.y1)], overhang) + read_beyond_painted,
+			None => effects.required_reach(),
+		};
+		let length_scale = lengths_to_frame.determinant().abs().sqrt();
+		let (reach, working_reach) = (reach * length_scale, (reach + effects.working_reach() - effects.required_reach()) * length_scale);
+
+		// Effects relative to the content's extent take its frame, measured in their effect space
+		let effect_to_frame = device_to_frame * effect_to_device;
+		let effect_frame = effect_frame.and_then(|frame| EffectFrame::new(effect_space.inverse() * frame, effect_to_frame));
+
+		// The content and what its effects read past it, reaching into the viewport and rounded out to whole pixels of the frame, and its effect frame where effects paint anywhere in it.
+		// Past the view, what they read without painting or reading around each pixel (like a mask's feather) is kept as far as it fits without lowering the resolution.
 		let viewport = Rect::new(0., 0., self.width() as f64, self.height() as f64);
 		let viewport_in_frame = Affine::new(device_to_frame.to_cols_array()).transform_rect_bbox(viewport);
-		let content_bounds = bounds.map_or(viewport_in_frame, |bounds| document_to_frame.transform_rect_bbox(bounds));
-		let region = content_bounds.inflate(reach, reach).intersect(viewport_in_frame.inflate(reach, reach)).expand();
+		let mut content_bounds = bounds.map_or(viewport_in_frame, |bounds| document_to_frame.transform_rect_bbox(bounds));
+		if let Some(frame) = effect_frame.filter(|_| bounds.is_some() && effects.paint_across_frame()) {
+			let [min, max] = frame.pixel_bounds();
+			content_bounds = content_bounds.union(Rect::new(min.x, min.y, max.x, max.y));
+		}
+		let max_size = self.max_texture_size.min(u16::MAX as u32);
+		let max_area = MAX_EFFECTS_AREA_PER_VIEWPORT_AREA * viewport.area();
+		let painted_region = content_bounds.inflate(working_reach, working_reach).intersect(viewport_in_frame.inflate(reach, reach));
+		let read_past_view = reach + growth_that_fits(painted_region, max_area, max_size as f64).min(working_reach - reach).max(0.);
+		let mut region = content_bounds
+			.inflate(working_reach, working_reach)
+			.intersect(viewport_in_frame.inflate(read_past_view, read_past_view))
+			.expand();
+
+		// Some read beyond the region, like a radial blur along its arcs, and content without bounds lies wherever they read
+		let visible = content_bounds.inflate(reach, reach).intersect(viewport_in_frame);
+		let corners = |rect: Rect| [DVec2::new(rect.x0, rect.y0), DVec2::new(rect.x1, rect.y1)];
+		if let Some([min, max]) = effects.source_region(corners(visible), effect_frame.as_ref(), effect_to_frame) {
+			if !(visible.width() > 0. && visible.height() > 0.) {
+				return;
+			}
+			let source = Rect::new(min.x, min.y, max.x, max.y);
+			region = match bounds {
+				Some(_) => source.intersect(content_bounds.inflate(working_reach, working_reach)),
+				None => source,
+			}
+			.expand();
+		}
+
 		if !(region.width() > 0. && region.height() > 0.) {
 			return;
 		}
 
 		// A region too large for one texture, or for its memory, renders at a lower resolution, which the blurs and shadows that make it so large hide.
 		// Its size rounds up to a size class so a group that moves between renders keeps reusing the same textures.
-		let max_size = self.max_texture_size.min(u16::MAX as u32);
-		let max_area = MAX_EFFECTS_AREA_PER_VIEWPORT_AREA * viewport.area();
 		let resolution = (max_size as f64 / region.width().max(region.height())).min((max_area / region.area()).sqrt()).min(1.);
 		let size_along = |length: f64| ((length * resolution).ceil() as u32).next_multiple_of(EFFECTS_SIZE_CLASS).min(max_size);
 		let size = UVec2::new(size_along(region.width()), size_along(region.height()));
 		let origin = region.origin().to_vec2();
 
-		let content_view = Affine::scale(resolution) * Affine::translate(-origin) * document_to_frame;
-		let effect_to_pixels = DAffine2::from_cols_array(&content_view.as_coeffs()) * effect_space;
-		let Some(renderer) = self.effects_renderer.as_deref_mut() else { return };
-		let result = renderer.render_effects(size, content_view, effects, fill, effect_to_pixels, capture, draw);
+		// What lies beneath, for the effects that read it, where each of the effects texture's pixels lands in it.
+		// Content without bounds reads nothing, as in SVG, and content reading past the scene's edges asks for the scene to be rendered grown by as much.
+		let reads_backdrop = (layers.reads_backdrop() || layers.content_reads_backdrop(fill)) && capture.is_none() && bounds.is_some() && self.backdrop_readable();
+		if reads_backdrop && layers.reads_around_backdrop() {
+			// A box reaches as far along each axis of the view as its square turned into it does, and a Gaussian as far every way as its widest stretch
+			let readers = (effects.operations()).filter(|operation| matches!(operation, graphic_types::EffectOperation::BackgroundBlur { .. }) && !operation.changes_nothing());
+			let linear = effect_to_device.matrix2;
+			let backdrop_reach: DVec2 = readers
+				.map(|operation| match operation {
+					graphic_types::EffectOperation::BackgroundBlur { box_blur: true, .. } => operation.reach() * (linear.abs() * DVec2::ONE),
+					_ => DVec2::splat(operation.reach() * largest_stretch(linear)),
+				})
+				.sum();
 
-		// Draw the result where the content was
-		self.images.push(SceneImage::Rendered(result));
-		let id = TextureId(self.images.len() as u64 - 1);
-		self.scene
-			.set_transform(Affine::new(frame_to_device.to_cols_array()) * Affine::translate(origin) * Affine::scale(1. / resolution));
-		self.scene.set_paint(PaintType::Image(Image {
-			image: ImageSource::external_texture(id, TextureRegion::Full, true),
-			sampler: peniko::ImageSampler::new(),
-		}));
-		self.scene.set_paint_transform(Affine::IDENTITY);
-		self.scene.fill_rect(&Rect::new(0., 0., size.x as f64, size.y as f64));
+			// The content in view reads what lies beneath only within its backdrop readers' reach, however far past the view the region extends
+			let region_in_device = Affine::new(frame_to_device.to_cols_array()).transform_rect_bbox(region);
+			let mut read_region = region_in_device.intersect(viewport.inflate(backdrop_reach.x, backdrop_reach.y));
+
+			// Content farther from the view than its backdrop reach needs no apron of its own, though later content reading through it may
+			if read_region.width() > 0. && read_region.height() > 0. {
+				// Where it reads earlier content reading what lies beneath, it reads what that content read too, from the latest back. O(readers drawn so far).
+				for &(earlier_bounds, earlier_reach) in self.backdrop_readers.iter().rev() {
+					let overlap = earlier_bounds.intersect(read_region);
+					if overlap.width() > 0. && overlap.height() > 0. {
+						read_region = read_region.union(overlap.inflate(earlier_reach.x, earlier_reach.y));
+					}
+				}
+
+				let past_edges = (-read_region.x0).max(-read_region.y0).max(read_region.x1 - viewport.x1).max(read_region.y1 - viewport.y1);
+				self.backdrop_apron = self.backdrop_apron.max(past_edges.max(0.).ceil() as u32);
+			}
+			self.backdrop_readers.extend(bounds.map(|bounds| (self.view.transform_rect_bbox(bounds), backdrop_reach)));
+		}
+
+		// Content reading past the edges by no more than a grown render holds stops the drawing, leaving all of it to that render
+		if (1..=self.largest_apron).contains(&self.backdrop_apron) {
+			self.drawing = false;
+		}
+		if !self.drawing {
+			return;
+		}
+		let backdrop = reads_backdrop.then(|| self.backdrop()).flatten();
+
+		let texture_to_device = Affine::new(frame_to_device.to_cols_array()) * Affine::translate(origin) * Affine::scale(1. / resolution);
+
+		let frame_to_pixels = Affine::scale(resolution) * Affine::translate(-origin);
+		let content_view = frame_to_pixels * document_to_frame;
+		let effect_to_pixels = DAffine2::from_cols_array(&content_view.as_coeffs()) * effect_space;
+		let effect_frame = effect_frame.map(|frame| frame.placed(DAffine2::from_cols_array(&frame_to_pixels.as_coeffs())));
+		let Some(renderer) = self.effects_renderer.as_deref_mut() else { return };
+		let backdrop = backdrop.as_ref().map(|backdrop| (backdrop, texture_to_device));
+		let results = renderer.render_effects(size, content_view, effects, &layers, fill, opacity, effect_to_pixels, effect_frame, backdrop, capture, draw_paint, draw);
+
+		// Draw each layer where the content was, blended onto what lies beneath, except a captured coverage, which is drawn as it is
+		let area = Rect::new(0., 0., size.x as f64, size.y as f64);
+		for (texture, blend_mode) in results {
+			let isolated = capture.is_none() && (opacity < 1. || blend_mode != core_types::blending::BlendMode::Normal);
+			if isolated {
+				self.scene.set_transform(texture_to_device);
+				self.scene.set_fill_rule(Fill::NonZero);
+				let blend_mode = peniko::BlendMode::new(blend_mode.to_peniko(), peniko::Compose::SrcOver);
+				self.scene.push_layer(Some(&area.to_path(SHAPE_TOLERANCE)), Some(blend_mode), Some(opacity), None, None);
+				self.pushed.push(Pushed::Layer);
+			}
+
+			self.images.push(SceneImage::Rendered(texture));
+			let id = TextureId(self.images.len() as u64 - 1);
+			self.scene.set_transform(texture_to_device);
+			self.scene.set_paint(PaintType::Image(Image {
+				image: ImageSource::external_texture(id, TextureRegion::Full, true),
+				sampler: peniko::ImageSampler::new(),
+			}));
+			self.scene.set_paint_transform(Affine::IDENTITY);
+			self.scene.fill_rect(&area);
+
+			if isolated {
+				self.pop_layer();
+			}
+		}
 	}
 
 	fn draw_image_source(&mut self, source: ImageSource, sampler: peniko::ImageSampler, transform: Affine, (width, height): (u32, u32)) {
@@ -357,24 +720,33 @@ impl<'a> VelloSceneBuilder<'a> {
 	fn image_source(&mut self, image: SceneImage) -> Option<(ImageSource, Affine, (u32, u32))> {
 		let (width, height) = match &image {
 			SceneImage::Pixels(data) => (data.width, data.height),
-			SceneImage::Raster(raster) => (raster.width, raster.height),
+			SceneImage::Raster { raster, .. } => (raster.width, raster.height),
 			SceneImage::Texture(texture) => (texture.width(), texture.height()),
 			SceneImage::Rendered(texture) => (texture.width(), texture.height()),
+			SceneImage::GeneratorTile { .. } => (GeneratorTile::SAMPLES, GeneratorTile::SAMPLES),
 		};
 		if width == 0 || height == 0 {
 			return None;
 		}
 
+		// Adjusted rasters aren't shared, since the same pixels can be drawn with different adjustments
 		let key = match &image {
-			SceneImage::Pixels(data) => ImageKey::Blob(data.data.id()),
-			SceneImage::Raster(raster) => ImageKey::Raster(raster.buffer_id()),
-			SceneImage::Texture(texture) => ImageKey::Texture(texture.clone()),
-			SceneImage::Rendered(texture) => ImageKey::Rendered(texture.clone()),
+			SceneImage::Pixels(data) => Some(ImageKey::Blob(data.data.id())),
+			SceneImage::Raster { raster, adjustments } if adjustments.is_empty() => Some(ImageKey::Raster(raster.buffer_id())),
+			SceneImage::Raster { .. } => None,
+			SceneImage::Texture(texture) => Some(ImageKey::Texture(texture.clone())),
+			SceneImage::Rendered(texture) => Some(ImageKey::Rendered(texture.clone())),
+			SceneImage::GeneratorTile { tile, .. } => Some(ImageKey::GeneratorTile(*tile)),
 		};
-		let id = *self.image_ids.entry(key).or_insert_with(|| {
-			self.images.push(image);
-			TextureId(self.images.len() as u64 - 1)
-		});
+		let images = &mut self.images;
+		let mut add_image = move |image| {
+			images.push(image);
+			TextureId(images.len() as u64 - 1)
+		};
+		let id = match key {
+			Some(key) => *self.image_ids.entry(key).or_insert_with(|| add_image(image)),
+			None => add_image(image),
+		};
 
 		let (texture_width, texture_height) = image_texture_size(width, height, self.max_texture_size);
 		let texture_to_image = Affine::scale_non_uniform(width as f64 / texture_width as f64, height as f64 / texture_height as f64);
@@ -457,6 +829,17 @@ fn is_similarity(linear: DMat2) -> bool {
 fn is_axis_aligned(linear: DMat2) -> bool {
 	let tolerance = 1e-9 * linear.x_axis.abs().max_element().max(linear.y_axis.abs().max_element());
 	(linear.x_axis.y.abs() <= tolerance && linear.y_axis.x.abs() <= tolerance) || (linear.x_axis.x.abs() <= tolerance && linear.y_axis.y.abs() <= tolerance)
+}
+
+/// How far `rect` can grow on every side, a pixel short of reaching `max_area` or `max_size` along either axis, or 0 if it already reaches them.
+fn growth_that_fits(rect: Rect, max_area: f64, max_size: f64) -> f64 {
+	let (width, height) = (rect.width().max(0.), rect.height().max(0.));
+
+	// The positive root of (width + 2 × growth) × (height + 2 × growth) = max_area, whose discriminant is never negative
+	let sum = width + height;
+	let by_area = (-sum + (sum * sum - 4. * (width * height - max_area)).sqrt()) / 4.;
+	let by_size = (max_size - width.max(height)) / 2.;
+	(by_area.min(by_size) - 1.).max(0.)
 }
 
 /// The most the linear map stretches any length, its largest singular value.

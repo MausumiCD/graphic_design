@@ -3,16 +3,7 @@ import type { Writable } from "svelte/store";
 import type { IconName } from "/src/icons";
 import type { SubscriptionsRouter } from "/src/subscriptions-router";
 import type { MessageBody } from "/src/subscriptions-router";
-import type {
-	NodeGraphErrorDiagnostic,
-	BoxSelection,
-	FrontendClickTargets,
-	ContextMenuInformation,
-	FrontendNode,
-	FrontendNodeType,
-	FrontendRemoteCursor,
-	WirePath,
-} from "/wrapper/pkg/graphite_wasm_wrapper";
+import type { NodeGraphErrorDiagnostic, BoxSelection, ContextMenuInformation, FrontendNode, FrontendNodeType, WirePath } from "/wrapper/pkg/graphite_wasm_wrapper";
 
 export type NodeGraphStore = ReturnType<typeof createNodeGraphStore>;
 
@@ -22,7 +13,6 @@ export type ThumbnailCanvases = { layersPanelCanvasId: number; nodeGraphCanvasId
 
 type NodeGraphStoreState = {
 	box: BoxSelection | undefined;
-	clickTargets: FrontendClickTargets | undefined;
 	contextMenuInformation: ContextMenuInformation | undefined;
 	errors: NodeGraphErrorDiagnostic[];
 	layerWidths: Map<bigint, number>;
@@ -45,7 +35,6 @@ type NodeGraphStoreState = {
 };
 const initialState: NodeGraphStoreState = {
 	box: undefined,
-	clickTargets: undefined,
 	contextMenuInformation: undefined,
 	errors: [],
 	layerWidths: new Map(),
@@ -124,10 +113,6 @@ export type GlideOffsets = { nodes: Map<bigint, [number, number]>; imports: [num
 const glideOffsetsStore: Writable<GlideOffsets> = import.meta.hot?.data?.glideOffsetsStore || writable<GlideOffsets>({ nodes: new Map(), imports: [0, 0], exports: [0, 0] });
 if (import.meta.hot) import.meta.hot.data.glideOffsetsStore = glideOffsetsStore;
 
-// Separate since cursors move every frame and only the overlay draws them
-const remoteCursorsStore: Writable<FrontendRemoteCursor[]> = import.meta.hot?.data?.remoteCursorsStore || writable<FrontendRemoteCursor[]>([]);
-if (import.meta.hot) import.meta.hot.data.remoteCursorsStore = remoteCursorsStore;
-
 export function createNodeGraphStore(subscriptions: SubscriptionsRouter) {
 	destroyNodeGraphStore();
 
@@ -145,17 +130,6 @@ export function createNodeGraphStore(subscriptions: SubscriptionsRouter) {
 	subscriptions.subscribeFrontendMessage("UpdateBox", (data) => {
 		update((state) => {
 			state.box = data.box;
-			return state;
-		});
-	});
-
-	subscriptions.subscribeFrontendMessage("UpdateNodeGraphCursors", (data) => {
-		remoteCursorsStore.set(data.cursors);
-	});
-
-	subscriptions.subscribeFrontendMessage("UpdateClickTargets", (data) => {
-		update((state) => {
-			state.clickTargets = data.clickTargets;
 			return state;
 		});
 	});
@@ -338,7 +312,7 @@ export function createNodeGraphStore(subscriptions: SubscriptionsRouter) {
 		});
 	});
 
-	return { subscribe, transformStore, importsExportsStore, visibleNodesStore, thumbnailImagesStore, wiresStore, wireInsertionPreviewStore, glideOffsetsStore, remoteCursorsStore };
+	return { subscribe, transformStore, importsExportsStore, visibleNodesStore, thumbnailImagesStore, wiresStore, wireInsertionPreviewStore, glideOffsetsStore };
 }
 
 export function destroyNodeGraphStore() {
@@ -347,8 +321,6 @@ export function destroyNodeGraphStore() {
 
 	subscriptions.unsubscribeFrontendMessage("SendUIMetadata");
 	subscriptions.unsubscribeFrontendMessage("UpdateBox");
-	subscriptions.unsubscribeFrontendMessage("UpdateNodeGraphCursors");
-	subscriptions.unsubscribeFrontendMessage("UpdateClickTargets");
 	subscriptions.unsubscribeFrontendMessage("UpdateContextMenuInformation");
 	subscriptions.unsubscribeFrontendMessage("UpdateImportReorderIndex");
 	subscriptions.unsubscribeFrontendMessage("UpdateExportReorderIndex");

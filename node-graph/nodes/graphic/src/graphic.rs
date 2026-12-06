@@ -1,12 +1,15 @@
 use brush_types::Stroke;
 use core_types::bounds::{BoundingBox, RenderBoundingBox};
 use core_types::list::{AttributeValueDyn, Item, List, ListDyn, NodeIdPath};
-use core_types::{ATTR_EDITOR_LAYER_PATH, ATTR_EDITOR_MERGED_LAYERS, ATTR_TRANSFORM, AnyHash, BlendMode, CacheHash, CloneVarArgs, Color, Context, Ctx, ExtractAll, Interrupt, OwnedContextImpl};
+use core_types::{
+	ATTR_EDITOR_LAYER_PATH, ATTR_EDITOR_MERGED_LAYERS, ATTR_EFFECTS, ATTR_TRANSFORM, AnyHash, BlendMode, CacheHash, CloneVarArgs, Color, Context, Ctx, ExtractAll, Interrupt, OwnedContextImpl,
+};
 use glam::{DAffine2, DVec2};
 use graphic_types::graphic::{Graphic, IntoGraphicList, is_lone_anonymous_leaf};
-use graphic_types::{Artboard, Vector};
+use graphic_types::{Artboard, Effects, Generator, Vector};
 use rand::SeedableRng;
 use rand::seq::SliceRandom;
+use raster_kernels::value_effects;
 use raster_types::{CPU, GPU, Raster};
 use std::cmp::Ordering;
 use vector_types::gradient::{GradientForm, GradientHueDirection, GradientInterpolation, GradientSpace, GradientSpread};
@@ -14,7 +17,7 @@ use vector_types::{Gradient, ReferencePoint};
 
 /// Returns the list with the item at the specified index removed.
 /// If no value exists at that index, the list is returned unchanged.
-#[node_macro::node(category("Data: List"), icon("NodeRemoveAtIndex"), name("Remove at Index"))]
+#[node_macro::node(category("Data: List"), icon("NodeRemoveAtIndex"), name("Remove at Index"), footprint_invariant)]
 fn remove_at_index<T: graphic_types::graphic::OmitIndex + Clone + Default>(
 	_: impl Ctx,
 	/// The list of data.
@@ -31,6 +34,7 @@ fn remove_at_index<T: graphic_types::graphic::OmitIndex + Clone + Default>(
 		List<Raster<GPU>>,
 		List<Color>,
 		List<Gradient>,
+		List<Generator>,
 		List<Artboard>,
 	)]
 	list: T,
@@ -48,7 +52,7 @@ fn remove_at_index<T: graphic_types::graphic::OmitIndex + Clone + Default>(
 
 /// Returns the item at the specified index in a list, keeping its attributes.
 /// If no value exists at that index, the element type's default is returned.
-#[node_macro::node(category("Data: List"), icon("NodeItemAtIndex"), name("Item at Index"))]
+#[node_macro::node(category("Data: List"), icon("NodeItemAtIndex"), name("Item at Index"), footprint_invariant)]
 fn item_at_index<T: Clone + Default + Send + Sync + 'static>(
 	_: impl Ctx,
 	/// The list of data to take the item from.
@@ -64,6 +68,7 @@ fn item_at_index<T: Clone + Default + Send + Sync + 'static>(
 		List<Raster<CPU>>,
 		List<Color>,
 		List<Gradient>,
+		List<Generator>,
 		List<Artboard>,
 	)]
 	list: List<T>,
@@ -85,7 +90,7 @@ fn item_at_index<T: Clone + Default + Send + Sync + 'static>(
 }
 
 /// Keeps chosen items from a list (those corresponding to `true` values) and discards the others (those corresponding to `false` values) based on the *Keep Pattern* `Bool` list. A short pattern is repeated over the remainder of the filtered list, allowing a pattern like `[true, false]` to keep every other item starting from the first. An empty pattern keeps all items.
-#[node_macro::node(category("Data: List"), icon("NodeFilter"))]
+#[node_macro::node(category("Data: List"), icon("NodeFilter"), footprint_invariant)]
 fn filter<T: Send + Sync + Clone + 'static>(
 	_: impl Ctx,
 	/// The list of data to filter.
@@ -102,6 +107,7 @@ fn filter<T: Send + Sync + Clone + 'static>(
 		List<Raster<GPU>>,
 		List<Color>,
 		List<Gradient>,
+		List<Generator>,
 		List<Artboard>,
 	)]
 	list: List<T>,
@@ -135,6 +141,7 @@ fn reverse<T: Send + Sync + Clone + 'static>(
 		List<Raster<GPU>>,
 		List<Color>,
 		List<Gradient>,
+		List<Generator>,
 		List<Artboard>,
 	)]
 	list: List<T>,
@@ -143,7 +150,7 @@ fn reverse<T: Send + Sync + Clone + 'static>(
 }
 
 /// Shifts the items in a list by a number of positions. With wrapping, items pushed off one end reappear at the other. Otherwise they are dropped, shortening the list.
-#[node_macro::node(category("Data: List"), icon("NodeShift"))]
+#[node_macro::node(category("Data: List"), icon("NodeShift"), footprint_invariant)]
 fn shift<T: Send + Sync + Clone + 'static>(
 	_: impl Ctx,
 	/// The list of data to shift.
@@ -160,6 +167,7 @@ fn shift<T: Send + Sync + Clone + 'static>(
 		List<Raster<GPU>>,
 		List<Color>,
 		List<Gradient>,
+		List<Generator>,
 		List<Artboard>,
 	)]
 	list: List<T>,
@@ -188,7 +196,7 @@ fn shift<T: Send + Sync + Clone + 'static>(
 }
 
 /// Randomly reorders the items in a list. The same seed always produces the same ordering.
-#[node_macro::node(category("Data: List"), icon("NodeShuffle"))]
+#[node_macro::node(category("Data: List"), icon("NodeShuffle"), footprint_invariant)]
 fn shuffle<T: Send + Sync + Clone + 'static>(
 	_: impl Ctx,
 	/// The list to have its items randomly reordered.
@@ -205,6 +213,7 @@ fn shuffle<T: Send + Sync + Clone + 'static>(
 		List<Raster<GPU>>,
 		List<Color>,
 		List<Gradient>,
+		List<Generator>,
 		List<Artboard>,
 	)]
 	list: List<T>,
@@ -244,7 +253,7 @@ fn number_sequence(
 // TODO: Return i64 instead of f64 once automatic type conversion is implemented for nodes with generic type inputs, so an integer output doesn't wall these indices off from the generic math nodes.
 // TODO: (Currently automatic type conversion only works for concrete types, via the Graphene preprocessor and not the full Graphene type system.)
 /// Counts out the index of each item in a list (0, 1, 2, and so on), producing a list of numbers with one for each item.
-#[node_macro::node(category("Data: List"), icon("NodeIndices"))]
+#[node_macro::node(category("Data: List"), icon("NodeIndices"), footprint_invariant)]
 fn indices(
 	_: impl Ctx,
 	/// The list whose items are counted.
@@ -260,7 +269,7 @@ fn indices(
 /// Extracts a portion of a list, starting at "Start" and ending before "End".
 ///
 /// Negative indices count from the end of the list. If the index of "Start" equals or exceeds "End", the result is an empty list.
-#[node_macro::node(category("Data: List"), icon("NodeSlice"))]
+#[node_macro::node(category("Data: List"), icon("NodeSlice"), footprint_invariant)]
 fn slice<T: Send + Sync + Clone + 'static>(
 	_: impl Ctx,
 	/// The list of data to take a portion of.
@@ -277,6 +286,7 @@ fn slice<T: Send + Sync + Clone + 'static>(
 		List<Raster<GPU>>,
 		List<Color>,
 		List<Gradient>,
+		List<Generator>,
 		List<Artboard>,
 	)]
 	list: List<T>,
@@ -342,7 +352,7 @@ pub enum SortError {
 }
 
 /// Reorders a list's items from smallest to largest, either by each item's own value or by a parallel list of sortable values in the *Sort Order* input. The sort is stable, so items with the same sort order retain their relative positions.
-#[node_macro::node(category("Data: List"), icon("NodeSort"))]
+#[node_macro::node(category("Data: List"), icon("NodeSort"), footprint_invariant)]
 fn sort<T: ElementOrder + Clone + Send + Sync + 'static, U: ElementOrder + Send + Sync + 'static>(
 	_: impl Ctx,
 	/// The list of data to reorder.
@@ -396,7 +406,7 @@ fn sort<T: ElementOrder + Clone + Send + Sync + 'static, U: ElementOrder + Send 
 	Ok(result)
 }
 
-#[node_macro::node(category("Data: List"), icon("NodeMap"))]
+#[node_macro::node(category("Data: List"), icon("NodeMap"), footprint_invariant)]
 fn map<Item: AnyHash + Send + Sync + CacheHash + Clone>(
 	ctx: impl Ctx + CloneVarArgs + ExtractAll,
 	#[implementations(
@@ -412,6 +422,7 @@ fn map<Item: AnyHash + Send + Sync + CacheHash + Clone>(
 		List<Raster<GPU>>,
 		List<Color>,
 		List<Gradient>,
+		List<Generator>,
 		List<Artboard>,
 	)]
 	content: List<Item>,
@@ -428,6 +439,7 @@ fn map<Item: AnyHash + Send + Sync + CacheHash + Clone>(
 		Context -> List<Raster<GPU>>,
 		Context -> List<Color>,
 		Context -> List<Gradient>,
+		Context -> List<Generator>,
 		Context -> List<Artboard>,
 	)]
 	mapped: impl Node<Context<'static>, Output = List<Item>>,
@@ -437,7 +449,7 @@ fn map<Item: AnyHash + Send + Sync + CacheHash + Clone>(
 	for (i, row) in content.into_iter().enumerate() {
 		let owned_ctx = OwnedContextImpl::from(ctx.clone());
 		let owned_ctx = owned_ctx.with_vararg(Box::new(row)).with_index(i);
-		let list = mapped.eval(owned_ctx.into_context())?;
+		let list = mapped.eval(&owned_ctx.into_context())?;
 
 		rows.extend(list);
 	}
@@ -474,7 +486,7 @@ fn iterate<T: AnyHash + Send + Sync + CacheHash + Clone>(
 	let mut result = content;
 	for index in 0..count {
 		let owned_ctx = OwnedContextImpl::from(ctx.clone()).with_vararg(Box::new(result)).with_index(index);
-		result = steps.eval(owned_ctx.into_context())?;
+		result = steps.eval(&owned_ctx.into_context())?;
 	}
 
 	Ok(result)
@@ -514,7 +526,7 @@ impl HasText for Raster<GPU> {}
 impl HasText for Color {}
 impl HasText for Gradient {}
 
-#[node_macro::node(category("Graphic"), icon("NodeMirror"))]
+#[node_macro::node(category("Graphic"), icon("NodeMirror"), footprint_invariant)]
 fn mirror<T: BoundingBox + HasText + Send + Clone>(
 	_: impl Ctx,
 	#[implementations(
@@ -594,7 +606,7 @@ fn path_of_subgraph(_: impl Ctx, node_path: Item<NodeIdPath>) -> Item<NodeIdPath
 #[node_macro::node(category(""))]
 fn write_layer_path<T: 'static + Send>(
 	_: impl Ctx,
-	#[implementations(String, bool, f64, i64, DVec2, DAffine2, Vector, Graphic, Raster<CPU>, Raster<GPU>, Color, Gradient, Artboard, Stroke)] content: Item<T>,
+	#[implementations(String, bool, f64, i64, DVec2, DAffine2, Vector, Graphic, Raster<CPU>, Raster<GPU>, Color, Gradient, Generator, Artboard, Stroke)] content: Item<T>,
 	/// How many entries to drop from the end of this node's path, itself included, to reach the layer or else the network holding it.
 	levels_up: Item<i64>,
 	/// The layer's ID if the network holding it was reached, which is empty if the layer itself was.
@@ -634,6 +646,7 @@ fn write_attribute<T: AnyHash + Clone + Send + Sync + CacheHash>(
 		List<Raster<GPU>>,
 		List<Color>,
 		List<Gradient>,
+		List<Generator>,
 		List<Artboard>,
 		List<BlendMode>,
 		List<GradientForm>,
@@ -652,7 +665,7 @@ fn write_attribute<T: AnyHash + Clone + Send + Sync + CacheHash>(
 	for index in 0..content.len() {
 		let row = content.clone_item(index).expect("index is within bounds");
 		let owned_ctx = OwnedContextImpl::from(ctx.clone()).with_vararg(Box::new(row)).with_index(index);
-		let v = value.eval(owned_ctx.into_context())?.into_element();
+		let v = value.eval(&owned_ctx.into_context())?.into_element();
 		content.set_attribute_value_dyn(&name, index, v);
 	}
 	Ok(content)
@@ -937,6 +950,7 @@ fn extend<T: Send + Clone>(
 		List<Raster<GPU>>,
 		List<Color>,
 		List<Gradient>,
+		List<Generator>,
 		List<Artboard>,
 		List<Stroke>,
 	)]
@@ -956,6 +970,7 @@ fn extend<T: Send + Clone>(
 		List<Raster<GPU>>,
 		List<Color>,
 		List<Gradient>,
+		List<Generator>,
 		List<Artboard>,
 		List<Stroke>,
 	)]
@@ -973,9 +988,9 @@ fn extend<T: Send + Clone>(
 #[node_macro::node(category(""))]
 fn legacy_layer_extend<T: Send + Clone>(
 	_: impl Ctx,
-	#[implementations(List<Artboard>, List<Graphic>, List<Vector>, List<String>, List<Raster<CPU>>, List<Raster<GPU>>, List<Color>, List<Gradient>)] base: List<T>,
+	#[implementations(List<Artboard>, List<Graphic>, List<Vector>, List<String>, List<Raster<CPU>>, List<Raster<GPU>>, List<Color>, List<Gradient>, List<Generator>)] base: List<T>,
 	#[expose]
-	#[implementations(List<Artboard>, List<Graphic>, List<Vector>, List<String>, List<Raster<CPU>>, List<Raster<GPU>>, List<Color>, List<Gradient>)]
+	#[implementations(List<Artboard>, List<Graphic>, List<Vector>, List<String>, List<Raster<CPU>>, List<Raster<GPU>>, List<Color>, List<Gradient>, List<Generator>)]
 	new: List<T>,
 	nested_node_path: Item<NodeIdPath>,
 ) -> List<T> {
@@ -1007,6 +1022,7 @@ fn into_group<T: Into<Graphic>>(
 		List<Raster<GPU>>,
 		List<Color>,
 		List<Gradient>,
+		List<Generator>,
 		List<String>,
 		List<DVec2>,
 		Item<DAffine2>, // TODO: Remove this
@@ -1151,7 +1167,16 @@ fn colors_to_gradient(_: impl Ctx, colors: List<Graphic>) -> Item<Gradient> {
 /// Unwraps a gradient into a `Color[]` of its stops, keeping any `position` and `midpoint` attributes that place them along the ramp. Attributes belonging to the gradient as a whole (like spread and interpolation), rather than its individual color stops, are not preserved.
 #[node_macro::node(category("Gradient"), icon("NodeGradientToColors"), name("Gradient to Colors"))]
 fn gradient_to_colors(_: impl Ctx, gradient: Item<Gradient>) -> List<Color> {
-	gradient.into_element().into_color_list()
+	// The effects the gradient carries, like adjustments and Blend Ifs, change each stop's color
+	let after_effects = gradient.attribute::<Effects>(ATTR_EFFECTS).map(value_effects::prepared_color_after_effects);
+
+	let mut colors = gradient.into_element().into_color_list();
+	if let Some(after_effects) = after_effects {
+		for color in colors.iter_element_values_mut() {
+			*color = after_effects(*color);
+		}
+	}
+	colors
 }
 
 #[cfg(test)]
@@ -1395,5 +1420,26 @@ mod test {
 
 		let restored = colors_to_gradient((), embed_colors(gradient_to_colors((), Item::new_from_element(gradient.clone()))));
 		assert_eq!(restored.element(), &gradient, "a default ramp should round trip without gaining attributes it never had");
+	}
+
+	#[test]
+	fn gradient_to_colors_fades_each_stop_by_the_blend_ifs_the_gradient_carries() {
+		use graphic_types::EffectOperation;
+		use graphic_types::blend_if::BlendIfRanges;
+
+		// Shown only where the gray is at least half
+		let mut hides_darks = BlendIfRanges::default();
+		hides_darks.content.gray.falloff_start = 50.;
+		hides_darks.content.gray.range_start = 50.;
+		let effects = Effects::from_operations([EffectOperation::BlendIf(Box::new(hides_darks))]);
+
+		let mut gradient = Gradient::from(vec![Color::BLACK, Color::WHITE]);
+		gradient.set_positions(&[0.25, 0.75]);
+		let colors = gradient_to_colors((), Item::new_from_element(gradient).with_attribute(ATTR_EFFECTS, effects));
+		assert_eq!(elements(&colors), [Color::BLACK.with_alpha(0.), Color::WHITE], "the dark stop should be hidden and the light one shown");
+
+		let mut expected = Gradient::from(vec![Color::BLACK.with_alpha(0.), Color::WHITE]);
+		expected.set_positions(&[0.25, 0.75]);
+		assert_eq!(colors_to_gradient((), embed_colors(colors)).element(), &expected, "each stop should keep its place");
 	}
 }

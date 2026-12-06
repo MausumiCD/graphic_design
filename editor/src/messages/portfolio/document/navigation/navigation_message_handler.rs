@@ -1,11 +1,11 @@
 use crate::application::Environment;
 use crate::consts::{
-	VIEWPORT_ROTATE_SNAP_INTERVAL, VIEWPORT_SCROLL_RATE, VIEWPORT_ZOOM_LEVELS, VIEWPORT_ZOOM_MIN_FRACTION_COVER, VIEWPORT_ZOOM_MOUSE_RATE, VIEWPORT_ZOOM_SCALE_MAX, VIEWPORT_ZOOM_SCALE_MIN,
-	VIEWPORT_ZOOM_TO_FIT_PADDING_SCALE_FACTOR,
+	DOUBLE_CLICK_ALLOWED_TRAVEL, VIEWPORT_ROTATE_SNAP_INTERVAL, VIEWPORT_SCROLL_RATE, VIEWPORT_ZOOM_LEVELS, VIEWPORT_ZOOM_MIN_FRACTION_COVER, VIEWPORT_ZOOM_MOUSE_RATE, VIEWPORT_ZOOM_SCALE_MAX,
+	VIEWPORT_ZOOM_SCALE_MIN, VIEWPORT_ZOOM_TO_FIT_PADDING_SCALE_FACTOR,
 };
 use crate::messages::frontend::utility_types::MouseCursorIcon;
 use crate::messages::input_mapper::utility_types::keyboard::{Key, MouseMotion};
-use crate::messages::input_mapper::utility_types::pointer::ViewportPosition;
+use crate::messages::input_mapper::utility_types::pointer::{MouseKeys, ViewportPosition};
 use crate::messages::portfolio::document::navigation::utility_types::NavigationOperation;
 use crate::messages::portfolio::document::utility_types::misc::PTZ;
 use crate::messages::portfolio::document::utility_types::network_interface::NodeNetworkInterface;
@@ -34,6 +34,8 @@ pub struct NavigationMessageHandler {
 	abortable_pan_start: Option<f64>,
 	/// Whether the current drag navigates the artwork behind the open node graph, rather than the graph itself.
 	artwork_behind_graph: bool,
+	/// Where a middle press began panning the open node graph, kept until the pointer travels too far for its release to still be a click.
+	graph_middle_click_start: Option<ViewportPosition>,
 }
 
 #[message_handler_data]
@@ -99,6 +101,10 @@ impl MessageHandler<NavigationMessage, NavigationMessageContext<'_>> for Navigat
 					return;
 				};
 				self.navigation_operation = NavigationOperation::Pan { pan_original_for_abort: ptz.pan };
+
+				// Released before traveling far, a middle press that pans the open graph is instead a click on the node under it
+				let middle_press_in_graph = graph_view_overlay_open && ipp.mouse.mouse_keys == MouseKeys::MIDDLE;
+				self.graph_middle_click_start = middle_press_in_graph.then_some(ipp.mouse.position);
 			}
 			NavigationMessage::BeginCanvasTilt { was_dispatched_from_menu } => {
 				let Some(ptz) = get_ptz(document_ptz, network_interface, graph_view_overlay_open, breadcrumb_network_path) else {
@@ -211,22 +217,36 @@ impl MessageHandler<NavigationMessage, NavigationMessageContext<'_>> for Navigat
 				}
 			}
 			NavigationMessage::CanvasZoomDecrease { center_on_mouse } => {
+				let document_bounds = if !graph_view_overlay_open {
+					// TODO: Cache this in node graph coordinates and apply the transform to the rectangle to get viewport coordinates
+					network_interface.document_bounds_viewport_space(true)
+				} else {
+					network_interface.graph_bounds_viewport_space(breadcrumb_network_path)
+				};
 				let Some(ptz) = get_ptz(document_ptz, network_interface, graph_view_overlay_open, breadcrumb_network_path) else {
 					return;
 				};
 
-				let new_scale = *VIEWPORT_ZOOM_LEVELS.iter().rev().find(|scale| **scale < ptz.zoom()).unwrap_or(&ptz.zoom());
+				let new_scale = zoom_levels().take_while(|&scale| scale < ptz.zoom()).last().unwrap_or(ptz.zoom());
+				let new_scale = (new_scale * Self::clamp_zoom(new_scale, document_bounds, old_zoom, viewport)).clamp(VIEWPORT_ZOOM_SCALE_MIN, VIEWPORT_ZOOM_SCALE_MAX);
 				if center_on_mouse {
 					responses.add(self.center_zoom(viewport.size().into(), new_scale / ptz.zoom(), ipp.mouse.position));
 				}
 				responses.add(NavigationMessage::CanvasZoomSet { zoom_factor: new_scale });
 			}
 			NavigationMessage::CanvasZoomIncrease { center_on_mouse } => {
+				let document_bounds = if !graph_view_overlay_open {
+					// TODO: Cache this in node graph coordinates and apply the transform to the rectangle to get viewport coordinates
+					network_interface.document_bounds_viewport_space(true)
+				} else {
+					network_interface.graph_bounds_viewport_space(breadcrumb_network_path)
+				};
 				let Some(ptz) = get_ptz(document_ptz, network_interface, graph_view_overlay_open, breadcrumb_network_path) else {
 					return;
 				};
 
-				let new_scale = *VIEWPORT_ZOOM_LEVELS.iter().find(|scale| **scale > ptz.zoom()).unwrap_or(&ptz.zoom());
+				let new_scale = zoom_levels().find(|&scale| scale > ptz.zoom()).unwrap_or(ptz.zoom());
+				let new_scale = (new_scale * Self::clamp_zoom(new_scale, document_bounds, old_zoom, viewport)).clamp(VIEWPORT_ZOOM_SCALE_MIN, VIEWPORT_ZOOM_SCALE_MAX);
 				if center_on_mouse {
 					responses.add(self.center_zoom(viewport.size().into(), new_scale / ptz.zoom(), ipp.mouse.position));
 				}
@@ -250,25 +270,18 @@ impl MessageHandler<NavigationMessage, NavigationMessageContext<'_>> for Navigat
 
 				zoom_factor *= Self::clamp_zoom(ptz.zoom() * zoom_factor, document_bounds, old_zoom, viewport);
 
-				responses.add(self.center_zoom(viewport.size().into(), zoom_factor, ipp.mouse.position));
-				responses.add(NavigationMessage::CanvasZoomSet {
-					zoom_factor: ptz.zoom() * zoom_factor,
-				});
+				// Held to the zoom range before panning toward the pointer, so wheeling against a limit leaves the view in place
+				let zoom = (ptz.zoom() * zoom_factor).clamp(VIEWPORT_ZOOM_SCALE_MIN, VIEWPORT_ZOOM_SCALE_MAX);
+				responses.add(self.center_zoom(viewport.size().into(), zoom / ptz.zoom(), ipp.mouse.position));
+				responses.add(NavigationMessage::CanvasZoomSet { zoom_factor: zoom });
 			}
+			// Sets exactly the zoom asked for, since the steps and gestures that keep the content from shrinking out of sight do so before sending it
 			NavigationMessage::CanvasZoomSet { zoom_factor } => {
-				let document_bounds = if !graph_view_overlay_open {
-					// TODO: Cache this in node graph coordinates and apply the transform to the rectangle to get viewport coordinates
-					network_interface.document_bounds_viewport_space(true)
-				} else {
-					network_interface.graph_bounds_viewport_space(breadcrumb_network_path)
-				};
 				let Some(ptz) = get_ptz_mut(document_ptz, network_interface, graph_view_overlay_open, breadcrumb_network_path) else {
 					log::error!("Could not get mutable PTZ in CanvasZoomSet");
 					return;
 				};
-				let zoom = zoom_factor.clamp(VIEWPORT_ZOOM_SCALE_MIN, VIEWPORT_ZOOM_SCALE_MAX);
-				let zoom = zoom * Self::clamp_zoom(zoom, document_bounds, old_zoom, viewport);
-				ptz.set_zoom(zoom);
+				ptz.set_zoom(zoom_factor.clamp(VIEWPORT_ZOOM_SCALE_MIN, VIEWPORT_ZOOM_SCALE_MAX));
 				if graph_view_overlay_open {
 					responses.add(NodeGraphMessage::UpdateGraphBarRight);
 				} else {
@@ -334,6 +347,13 @@ impl MessageHandler<NavigationMessage, NavigationMessageContext<'_>> for Navigat
 				responses.add(ToolMessage::UpdateCursor);
 				responses.add(ToolMessage::UpdateHints);
 				responses.add(NavigateToolMessage::End);
+
+				// Not a pan after all, but a middle click in the graph
+				let middle_click_start = self.graph_middle_click_start.take();
+				let middle_released = !ipp.mouse.mouse_keys.contains(MouseKeys::MIDDLE);
+				if !abort_transform && middle_released && middle_click_start.is_some_and(|start| start.distance(ipp.mouse.position) <= DOUBLE_CLICK_ALLOWED_TRAVEL) {
+					responses.add(NodeGraphMessage::MiddleClick);
+				}
 			}
 			NavigationMessage::EndCanvasPTZWithClick { commit_key } => {
 				self.finish_operation_with_click = false;
@@ -410,6 +430,10 @@ impl MessageHandler<NavigationMessage, NavigationMessageContext<'_>> for Navigat
 				}
 			}
 			NavigationMessage::PointerMove { snap } => {
+				if self.graph_middle_click_start.is_some_and(|start| start.distance(ipp.mouse.position) > DOUBLE_CLICK_ALLOWED_TRAVEL) {
+					self.graph_middle_click_start = None;
+				}
+
 				match self.navigation_operation {
 					NavigationOperation::None => {}
 					NavigationOperation::Pan { .. } => {
@@ -591,8 +615,31 @@ impl NavigationMessageHandler {
 
 pub fn snapped_zoom(navigation_operation: &NavigationOperation, zoom: f64) -> f64 {
 	if matches!(navigation_operation, NavigationOperation::Zoom { snap: true, .. }) {
-		*VIEWPORT_ZOOM_LEVELS.iter().min_by(|a, b| (**a - zoom).abs().partial_cmp(&(**b - zoom).abs()).unwrap()).unwrap_or(&zoom)
+		zoom_levels().min_by(|a, b| (a - zoom).abs().total_cmp(&(b - zoom).abs())).unwrap_or(zoom)
 	} else {
 		zoom
+	}
+}
+
+/// The preset zoom levels, ascending: the listed ones, then 1, 1.25, and 1.5625 times each power of two (as the list ends with) up to the deepest zoom.
+fn zoom_levels() -> impl Iterator<Item = f64> {
+	let last_listed = VIEWPORT_ZOOM_LEVELS[VIEWPORT_ZOOM_LEVELS.len() - 1];
+	let doubling_steps = (0..).flat_map(|power| [1., 1.25, 1.5625].map(|step| 2_f64.powi(power) * step));
+
+	VIEWPORT_ZOOM_LEVELS
+		.into_iter()
+		.chain(doubling_steps.skip_while(move |&level| level <= last_listed).take_while(|&level| level < VIEWPORT_ZOOM_SCALE_MAX))
+		.chain([VIEWPORT_ZOOM_SCALE_MAX])
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn the_zoom_levels_step_up_evenly_to_the_deepest_zoom() {
+		let levels: Vec<f64> = zoom_levels().collect();
+		assert!(levels.windows(2).all(|pair| pair[1] > pair[0] && pair[1] / pair[0] <= 1.6), "{levels:?}");
+		assert_eq!(levels.last(), Some(&VIEWPORT_ZOOM_SCALE_MAX));
 	}
 }

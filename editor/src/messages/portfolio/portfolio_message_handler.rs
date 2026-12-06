@@ -168,6 +168,7 @@ impl MessageHandler<PortfolioMessage, PortfolioMessageContext<'_>> for Portfolio
 					has_no_documents: self.document_ids.is_empty(),
 				};
 				self.workspace.process_message(message, responses, context);
+				self.end_history_preview_without_panel(responses);
 			}
 
 			// Messages
@@ -271,7 +272,7 @@ impl MessageHandler<PortfolioMessage, PortfolioMessageContext<'_>> for Portfolio
 				let Some(document) = self.documents.get_mut(&document_id) else { return };
 				let Some(container) = document.container.clone() else { return };
 
-				match container.write_non_blocking(legacy_path(), document.serialize_document().as_bytes()) {
+				document.with_current_state(|document| match container.write_non_blocking(legacy_path(), document.serialize_document().as_bytes()) {
 					Ok(()) => {
 						document.commit_storage_snapshot(&resource_storage.resources_mut());
 						document.set_auto_save_state(true);
@@ -284,7 +285,7 @@ impl MessageHandler<PortfolioMessage, PortfolioMessageContext<'_>> for Portfolio
 							description: format!("Save your documents manually to avoid losing changes.\n\n{error}"),
 						});
 					}
-				}
+				});
 				responses.add(PersistentStateMessage::WriteState);
 			}
 			PortfolioMessage::CloseActiveDocumentWithConfirmation => {
@@ -944,6 +945,8 @@ impl MessageHandler<PortfolioMessage, PortfolioMessageContext<'_>> for Portfolio
 				self.active_document_id = Some(document_id);
 				self.restore_select = None;
 
+				self.end_history_preview_without_panel(responses);
+
 				responses.add(MenuBarMessage::SendLayout);
 				responses.add(PortfolioMessage::UpdateOpenDocumentsList);
 				responses.add(FrontendMessage::UpdateActiveDocument { document_id });
@@ -992,16 +995,6 @@ impl MessageHandler<PortfolioMessage, PortfolioMessageContext<'_>> for Portfolio
 			} => {
 				let document_id = self.active_document_id.expect("Tried to render non-existent document");
 				let document = self.documents.get_mut(&document_id).expect("Tried to render non-existent document");
-
-				// An export now would capture the fallbacks drawn in place of fonts and images still loading
-				if document.resources.awaiting_resources() {
-					responses.add(DialogMessage::DisplayDialogError {
-						title: "Unable to export document".to_string(),
-						description: "The document's fonts or images are still loading. Try again once they finish.".to_string(),
-					});
-					return;
-				}
-
 				let export_config = ExportConfig {
 					name,
 					file_type,
@@ -1009,9 +1002,8 @@ impl MessageHandler<PortfolioMessage, PortfolioMessageContext<'_>> for Portfolio
 					bounds,
 					artboard_name,
 					artboard_count,
-					..Default::default()
 				};
-				let result = self.executor.submit_document_export(document, document_id, export_config);
+				let result = self.executor.submit_document_export(document, export_config);
 
 				if let Err(description) = result {
 					responses.add(DialogMessage::DisplayDialogError {
@@ -1026,18 +1018,6 @@ impl MessageHandler<PortfolioMessage, PortfolioMessageContext<'_>> for Portfolio
 				#[cfg(not(target_family = "wasm"))]
 				responses.add(FrontendMessage::WakeNodeRuntime);
 			}
-			PortfolioMessage::SaveRasterizedExport { name, file_type, width, height, data } => match file_type.encode(width, height, data) {
-				Ok(content) => responses.add(FrontendMessage::TriggerSaveFile {
-					name,
-					folder: None,
-					filters: vec![file_type.file_filter()],
-					content: content.into(),
-				}),
-				Err(description) => responses.add(DialogMessage::DisplayDialogError {
-					title: "Unable to export document".to_string(),
-					description,
-				}),
-			},
 			PortfolioMessage::SubmitActiveGraphRender => {
 				if let Some(document_id) = self.active_document_id {
 					responses.add(PortfolioMessage::SubmitGraphRender { document_id, ignore_hash: false });
@@ -1051,7 +1031,7 @@ impl MessageHandler<PortfolioMessage, PortfolioMessageContext<'_>> for Portfolio
 					return;
 				};
 
-				// Skip rendering while a resource is still loading, so its fallback isn't drawn in the meantime.
+				// Skip rendering while a resource is still loading, so its error isn't shown in the meantime.
 				// Each load queues `RunDocumentGraph` when it succeeds or fails, so the render goes ahead once none are left.
 				if document.resources.awaiting_resources() {
 					return;
@@ -1074,7 +1054,7 @@ impl MessageHandler<PortfolioMessage, PortfolioMessageContext<'_>> for Portfolio
 				}
 
 				// TODO: Remove this when we do the SVG rendering with a separate library on desktop, thus avoiding a need for the hole punch.
-				// TODO: See #3796. There is a second instance of this todo comment and code block (be sure to remove both).
+				// TODO: See #3796.
 				#[cfg(not(target_family = "wasm"))]
 				responses.add_front(FrontendMessage::UpdateViewportHolePunch {
 					active: document.render_mode != graphene_std::vector::style::RenderMode::SvgPreview,
@@ -1150,18 +1130,14 @@ impl MessageHandler<PortfolioMessage, PortfolioMessageContext<'_>> for Portfolio
 				}
 			}
 			PortfolioMessage::SubmitClipboardSvg { id } => {
-				let layers = self.active_document().map(|document| {
-					let selected = document.partition_selection().layers;
-					let mut layers = document
-						.metadata()
-						.all_layers()
-						.filter(|layer| selected.contains(layer))
-						.map(|layer| layer.to_node())
-						.collect::<Vec<_>>();
-					layers.reverse();
-					layers
-				});
-				responses.add(self.executor.submit_clipboard_svg(self.active_document_id, id, layers.unwrap_or_default()));
+				let Some(document) = self.active_document_id.and_then(|document_id| self.documents.get(&document_id)) else {
+					responses.add(ClipboardMessage::Rendered { id, svg: None });
+					return;
+				};
+				let selected = document.partition_selection().layers;
+				let mut layers = document.metadata().all_layers().filter(|layer| selected.contains(layer)).collect::<Vec<_>>();
+				layers.reverse();
+				responses.add(self.executor.submit_clipboard_svg(document, id, &layers));
 			}
 			PortfolioMessage::ToggleResetNodesToDefinitionsOnOpen => {
 				self.reset_node_definitions_on_open = !self.reset_node_definitions_on_open;
@@ -1219,6 +1195,14 @@ impl MessageHandler<PortfolioMessage, PortfolioMessageContext<'_>> for Portfolio
 }
 
 impl PortfolioMessageHandler {
+	/// Ends the active document's preview while the History panel is hidden, since the next edit would continue from it.
+	fn end_history_preview_without_panel(&self, responses: &mut VecDeque<Message>) {
+		let history_panel_shown = self.workspace.panel_layout.is_panel_visible(PanelType::History) && !self.workspace.panel_layout.focus_document;
+		if !history_panel_shown && self.active_document().is_some_and(|document| document.previewed_history_step().is_some()) {
+			responses.add(DocumentMessage::PreviewHistoryStep { rev: None });
+		}
+	}
+
 	pub fn new(executor: NodeGraphExecutor, document_store: Arc<dyn document_container::store::DocumentStore>) -> Self {
 		Self {
 			documents: Default::default(),

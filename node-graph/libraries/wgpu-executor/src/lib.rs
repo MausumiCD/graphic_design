@@ -4,7 +4,9 @@ mod deferred_svg_images;
 mod pipeline;
 mod texture_cache;
 pub mod texture_conversion;
+mod vello_adjustments;
 mod vello_effects;
+mod vello_generators;
 mod vello_render;
 
 use crate::texture_cache::TextureCache;
@@ -82,9 +84,7 @@ impl WgpuExecutor {
 		let view = vello_gpu::kurbo::Affine::new(view.to_cols_array());
 
 		let mut canvas = self.inner.document_canvas.lock().unwrap_or_else(PoisonError::into_inner);
-		self.inner
-			.vello_renderer
-			.render(&mut canvas, &self.context().device, &self.context().queue, draw, view, size, &texture)?;
+		self.inner.vello_renderer.render(self, &mut canvas, draw, view, size, &texture)?;
 
 		Ok(texture)
 	}
@@ -93,17 +93,20 @@ impl WgpuExecutor {
 	pub fn render_vello_scene_on_canvas(&self, canvas: &mut VelloCanvas, scene: VelloSceneBuilder) -> Result<Texture> {
 		let texture = self.request_texture(UVec2::new(scene.width() as u32, scene.height() as u32));
 
-		self.inner.vello_renderer.render_scene(canvas, &self.context().device, &self.context().queue, scene, &texture);
+		self.inner.vello_renderer.render_scene(self, canvas, scene, &texture);
 
 		Ok(texture)
 	}
 
-	/// Reads an `Rgba8Unorm` texture's pixels back to the CPU, as tightly packed rows, waiting on the GPU.
+	/// Reads a texture's pixels back to the CPU, as tightly packed rows of the bytes its format stores, waiting on the GPU.
 	/// Fails in a browser, which hands over the pixels only once control returns to it.
 	pub fn read_texture_pixels(&self, texture: &wgpu::Texture) -> Result<Vec<u8>> {
 		let device = &self.context().device;
 		let (width, height) = (texture.width(), texture.height());
-		let row_bytes = width * 4;
+		let Some(pixel_bytes) = texture.format().block_copy_size(None) else {
+			anyhow::bail!("The texture's format can't be read back");
+		};
+		let row_bytes = width * pixel_bytes;
 		let padded_row_bytes = row_bytes.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
 
 		let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -160,7 +163,11 @@ impl WgpuExecutor {
 	}
 
 	pub fn request_texture_with_format(&self, size: UVec2, format: wgpu::TextureFormat) -> Texture {
-		self.inner.texture_cache.lock().unwrap().request_texture(&self.context().device, size, format)
+		self.request_texture_with_mips(size, format, 1)
+	}
+
+	pub fn request_texture_with_mips(&self, size: UVec2, format: wgpu::TextureFormat, mip_level_count: u32) -> Texture {
+		self.inner.texture_cache.lock().unwrap().request_texture(self.context(), size, format, mip_level_count)
 	}
 
 	pub fn create_buffer(&self, desc: &wgpu::BufferDescriptor) -> Buffer {

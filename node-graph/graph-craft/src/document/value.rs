@@ -18,7 +18,6 @@ use graphic_types::vector_types::vector::style::DashPattern;
 use graphic_types::vector_types::vector::style::{Gradient, GradientRamp};
 use graphic_types::vector_types::vector::{self, ReferencePoint};
 use graphic_types::{Artboard, Graphic, Vector};
-use rendering::deferred_image::EffectMapPlacement;
 use rendering::{CanvasImage, RenderMetadata};
 use std::fmt::Display;
 use std::hash::Hash;
@@ -532,12 +531,27 @@ tagged_value! {
 	CellularDistanceFunction(raster_nodes::adjustments::CellularDistanceFunction),
 	CellularReturnType(raster_nodes::adjustments::CellularReturnType),
 	DomainWarpType(raster_nodes::adjustments::DomainWarpType),
+	MandelbrotFractal(raster_nodes::adjustments::MandelbrotFractal),
+	MandelbrotExterior(raster_nodes::adjustments::MandelbrotExterior),
+	MandelbrotInterior(raster_nodes::adjustments::MandelbrotInterior),
 	RelativeAbsolute(raster_nodes::adjustments::RelativeAbsolute),
 	SelectiveColorChoice(raster_nodes::adjustments::SelectiveColorChoice),
 	TonalRange(raster_nodes::adjustments::TonalRange),
 	AdjustmentChannel(raster_nodes::adjustments::AdjustmentChannel),
 	HueSaturationRange(raster_nodes::adjustments::HueSaturationRange),
 	GlowTechnique(graphic_types::GlowTechnique),
+	GlowSource(graphic_types::GlowSource),
+	MaskMode(graphic_types::MaskMode),
+	MinimumMaximumMode(graphic_types::MinimumMaximumMode),
+	BevelStyle(graphic_types::BevelStyle),
+	BevelDirection(graphic_types::BevelDirection),
+	BevelTechnique(graphic_types::BevelTechnique),
+	NoiseDistribution(graphic_types::NoiseDistribution),
+	RadialBlurMethod(graphic_types::RadialBlurMethod),
+	WarpStyle(graphic_types::WarpStyle),
+	WaveType(graphic_types::WaveType),
+	DisplaceMode(graphic_types::DisplaceMode),
+	BlendIfChannel(graphic_types::BlendIfChannel),
 	GridType(vector::misc::GridType),
 	GridTopology(vector::misc::GridTopology),
 	ArcType(vector::misc::ArcType),
@@ -672,20 +686,82 @@ impl TaggedValue {
 			None
 		}
 
-		// The Inspector's X, Y, W, H (e.g. "0., 0., 1000., 1000."), rendered at 100% resolution
-		fn to_footprint(input: &str) -> Option<Footprint> {
+		// The Inspector's X, Y, W, H (e.g. "0., 0., 1000., 1000."), as a transform's translation and scale
+		fn to_daffine2(input: &str) -> Option<DAffine2> {
 			let values: Option<Vec<f64>> = input.split(',').map(to_number).collect();
 			let Some(&[x, y, width, height]) = values.as_deref() else {
-				log::error!("Invalid Footprint default, which needs X, Y, W, H: {input}");
+				log::error!("Invalid default, which needs X, Y, W, H: {input}");
 				return None;
 			};
-			let size = DVec2::new(width, height);
+
+			Some(DAffine2::from_scale_angle_translation(DVec2::new(width, height), 0., DVec2::new(x, y)))
+		}
+
+		// The Inspector's X, Y, W, H, rendered at 100% resolution
+		fn to_footprint(input: &str) -> Option<Footprint> {
+			let transform = to_daffine2(input)?;
 
 			Some(Footprint {
-				transform: DAffine2::from_scale_angle_translation(size, 0., DVec2::new(x, y)),
-				resolution: size.as_uvec2(),
+				transform,
+				resolution: transform.matrix2.diagonal().as_uvec2(),
 				..Default::default()
 			})
+		}
+
+		fn to_stroke_align(input: &str) -> Option<vector::style::StrokeAlign> {
+			let mut choices = input.split("::");
+			let (first, second) = (choices.next()?.trim(), choices.next()?.trim());
+			if first == "StrokeAlign" {
+				return Some(match second {
+					"Center" => vector::style::StrokeAlign::Center,
+					"Inside" => vector::style::StrokeAlign::Inside,
+					"Outside" => vector::style::StrokeAlign::Outside,
+					_ => {
+						log::error!("Invalid StrokeAlign default type variant: {input}");
+						return None;
+					}
+				});
+			}
+
+			log::error!("Invalid StrokeAlign default type: {input}");
+			None
+		}
+
+		fn to_gradient_spread(input: &str) -> Option<vector::style::GradientSpread> {
+			use vector::style::GradientSpread;
+
+			let Some(("GradientSpread", variant)) = input.split_once("::").map(|(first, second)| (first.trim(), second.trim())) else {
+				log::error!("Invalid GradientSpread default type: {input}");
+				return None;
+			};
+			let spread = [GradientSpread::Pad, GradientSpread::Reflect, GradientSpread::Repeat, GradientSpread::Clear]
+				.into_iter()
+				.find(|spread| format!("{spread:?}") == variant);
+			if spread.is_none() {
+				log::error!("Invalid GradientSpread default type variant: {input}");
+			}
+			spread
+		}
+
+		fn to_blend_mode(input: &str) -> Option<core_types::blending::BlendMode> {
+			use core_types::blending::BlendMode;
+
+			let Some(("BlendMode", variant)) = input.split_once("::").map(|(first, second)| (first.trim(), second.trim())) else {
+				log::error!("Invalid BlendMode default type: {input}");
+				return None;
+			};
+
+			// The variants hidden from the standard list are valid defaults too
+			let blend_mode = BlendMode::list()
+				.into_iter()
+				.flatten()
+				.chain(&[BlendMode::Erase, BlendMode::Restore, BlendMode::MultiplyAlpha])
+				.find(|blend_mode| format!("{blend_mode:?}") == variant)
+				.copied();
+			if blend_mode.is_none() {
+				log::error!("Invalid BlendMode default type variant: {input}");
+			}
+			blend_mode
 		}
 
 		match ty {
@@ -700,6 +776,7 @@ impl TaggedValue {
 					() if ty == TypeId::of::<f64>() => to_number(string).map(TaggedValue::Number)?,
 					() if ty == TypeId::of::<i64>() => to_number(string).map(TaggedValue::Integer)?,
 					() if ty == TypeId::of::<DVec2>() => to_dvec2(string).map(TaggedValue::DVec2)?,
+					() if ty == TypeId::of::<DAffine2>() => to_daffine2(string).map(TaggedValue::DAffine2)?,
 					() if ty == TypeId::of::<bool>() => FromStr::from_str(string).map(TaggedValue::Bool).ok()?,
 					() if ty == TypeId::of::<Color>() => to_color(string).map(TaggedValue::Color)?,
 					// The Fill/Stroke paint wires carry `Graphic` or `Gradient` elements, so a paint default parses through the element recursion as a color or gradient literal
@@ -707,9 +784,15 @@ impl TaggedValue {
 					() if ty == TypeId::of::<Gradient>() => to_gradient(string).map(|gradient| TaggedValue::GradientRamp(gradient.into()))?,
 					() if ty == TypeId::of::<ReferencePoint>() => to_reference_point(string).map(TaggedValue::ReferencePoint)?,
 					() if ty == TypeId::of::<Footprint>() => to_footprint(string).map(TaggedValue::Footprint)?,
+					() if ty == TypeId::of::<vector::style::StrokeAlign>() => to_stroke_align(string).map(TaggedValue::StrokeAlign)?,
+					() if ty == TypeId::of::<core_types::blending::BlendMode>() => to_blend_mode(string).map(TaggedValue::BlendMode)?,
+					() if ty == TypeId::of::<vector::style::GradientSpread>() => to_gradient_spread(string).map(TaggedValue::GradientSpread)?,
 					() if ty == TypeId::of::<DashPattern>() => TaggedValue::DashPattern(core_types::misc::parse_f64_list(string)),
 					() if ty == TypeId::of::<BoxCorners>() => TaggedValue::BoxCorners(core_types::misc::parse_f64_list(string)),
-					_ => return None,
+					_ => {
+						log::error!("No parser for a default value of type `{}`: {string}", concrete_type.name);
+						return None;
+					}
 				};
 				Some(ty)
 			}
@@ -921,12 +1004,7 @@ pub enum RenderOutputType {
 		svg: String,
 		/// The images the SVG draws to canvases, by the canvas ID their placeholders name.
 		image_data: Vec<(u64, CanvasImage)>,
-		/// Maps of effects' coverages the GPU rendered for the SVG's filters, which go in place of their placeholders once read back.
-		#[serde(skip)]
-		effect_maps: Vec<(EffectMapPlacement, graphene_application_io::Texture)>,
 	},
-	#[cfg(target_family = "wasm")]
-	CanvasFrame { canvas_id: u64, resolution: DVec2 },
 }
 
 impl CacheHash for RenderOutputType {
@@ -939,18 +1017,9 @@ impl CacheHash for RenderOutputType {
 				width.cache_hash(state);
 				height.cache_hash(state);
 			}
-			Self::Svg { svg, image_data, effect_maps } => {
+			Self::Svg { svg, image_data } => {
 				svg.cache_hash(state);
 				image_data.cache_hash(state);
-				for (placement, texture) in effect_maps {
-					placement.id.cache_hash(state);
-					texture.hash(state);
-				}
-			}
-			#[cfg(target_family = "wasm")]
-			Self::CanvasFrame { canvas_id, resolution } => {
-				canvas_id.cache_hash(state);
-				resolution.cache_hash(state);
 			}
 		}
 	}
@@ -1082,6 +1151,13 @@ mod number_default_parsing {
 			Some(TaggedValue::Footprint(expected))
 		);
 		assert_eq!(TaggedValue::from_primitive_string("1., 2., 3.", &item!(Footprint)), None);
+	}
+
+	#[test]
+	fn transform_defaults_parse_as_x_y_width_height() {
+		let expected = DAffine2::from_scale_angle_translation(DVec2::new(500., 400.), 0., DVec2::new(250., -20.));
+		assert_eq!(TaggedValue::from_primitive_string("250., - 20., 500., 400.", &item!(DAffine2)), Some(TaggedValue::DAffine2(expected)));
+		assert_eq!(TaggedValue::from_primitive_string("1., 2.", &item!(DAffine2)), None);
 	}
 }
 

@@ -913,6 +913,153 @@ fn a_dropped_interaction_leaves_the_line_and_the_room_follows() {
 	assert_eq!(guest.retired_registry(), host.retired_registry());
 }
 
+/// Dropping a peer's first step keeps the registration it carried while a later step of that peer is minted again, so
+/// that step still names the person who made it.
+#[test]
+fn dropping_a_peers_first_step_keeps_the_registration_its_later_steps_need() {
+	fn retire_guest_step(guest: &mut Session, host: &mut Session, key: &str) -> Rev {
+		let hot = guest.stage_ops([set_attribute(key, 1)]).expect("stage");
+		for hot_op in &hot {
+			host.replay_hot_op(hot_op.clone()).expect("the guest's ops reach the host");
+		}
+		let ids: Vec<HotOpId> = hot.iter().map(HotOp::id).collect();
+		let closing = *host.retire_hot_ops(&ids).expect("retire").last().expect("the guest's step");
+		host.mark_interaction_end(closing);
+		let missing: Vec<Delta> = host.cloned_deltas().into_iter().filter(|delta| guest.delta(delta.id).is_none()).collect();
+		guest.merge(missing).expect("merge");
+		guest.discard_hot_ops(&ids);
+		closing
+	}
+	let mut host = Session::with_peer(PeerId(1));
+	host.commit_op_for_test(set_attribute("base", 0)).expect("base");
+	let base = host.head_rev().expect("rev");
+	host.mark_interaction_end(base);
+	let mut guest = Session::load(PeerId(2), UserId(2), host.retired_registry().clone(), host.cloned_deltas(), host.head_rev(), Vec::new(), 0);
+
+	let first = retire_guest_step(&mut guest, &mut host, "first");
+	retire_guest_step(&mut guest, &mut host, "second");
+	assert_eq!(host.user_of(PeerId(2)), Some(UserId(2)));
+
+	host.drop_interaction(first).expect("drop");
+	assert_eq!(host.user_of(PeerId(2)), Some(UserId(2)), "the later step still names the guest's person");
+}
+
+/// Removing a step repairs the steps after it without changing which output of a node they take.
+#[test]
+fn removing_a_step_keeps_the_output_a_later_step_takes() {
+	let (taken, unrelated) = (NodeId(1), NodeId(2));
+	let node = || Node::new(NetworkId(5), Implementation::ProtoNode(ResourceId::new()), 1);
+
+	let mut session = Session::with_peer(PeerId(1));
+	step(&mut session, add_network(5));
+	step(&mut session, RegistryDelta::AddNode { id: taken, node: node() });
+	let dropped = step(&mut session, RegistryDelta::AddNode { id: unrelated, node: node() });
+	let second_output = NodeInput::Node { id: taken, index: 1 };
+	let export = RegistryDelta::SetNetworkExport {
+		id: NetworkId(5),
+		index: 0,
+		export: Some(second_output.clone()),
+	};
+	step(&mut session, export);
+
+	session.drop_interaction(dropped).expect("drop");
+	let exports = &session.retired_registry().networks[&NetworkId(5)].exports;
+	assert_eq!(exports[0].target, Some(second_output));
+}
+
+/// Bringing back a step that set what a chain rests on keeps its value, rather than the one the line had before.
+#[test]
+fn bringing_back_a_step_keeps_the_value_it_gave_a_chain_bottom() {
+	let (layer, unrelated) = (NodeId(1), NodeId(2));
+	let value = |text: &str| NodeInput::Value {
+		value: Value::from(serde_json::json!(text)),
+		exposed: false,
+	};
+	let node = || Node::new(NetworkId(5), Implementation::ProtoNode(ResourceId::new()), 1);
+
+	let mut session = Session::with_peer(PeerId(1));
+	step(&mut session, add_network(5));
+	step(&mut session, RegistryDelta::AddNode { id: layer, node: node() });
+	let export = RegistryDelta::SetNetworkExport {
+		id: NetworkId(5),
+		index: 0,
+		export: Some(NodeInput::Node { id: layer, index: 0 }),
+	};
+	let exported = step(&mut session, export);
+	let set_bottom = RegistryDelta::ChangeNodeInput {
+		id: layer,
+		index: 0,
+		new_input: value("set by the step"),
+	};
+	let changed = step(&mut session, set_bottom);
+	session.move_head_to(exported).expect("go back to before the change");
+	step(&mut session, RegistryDelta::AddNode { id: unrelated, node: node() });
+
+	session.restore_interaction(changed).expect("bring the change back");
+	assert_eq!(session.retired_registry().node_instances[&layer].inputs()[0].input, value("set by the step"));
+}
+
+/// Bringing back the deletion of a node without inputs, wired since into a node the deletion predates, gives that input
+/// back its value from before, as there is nothing to reconnect it to.
+#[test]
+fn deleting_a_node_without_inputs_gives_the_input_it_fed_its_earlier_value() {
+	let (source, consumer) = (NodeId(1), NodeId(2));
+	let source_node = Node::new(NetworkId(5), Implementation::ProtoNode(ResourceId::new()), 0);
+	let consumer_node = Node::new(NetworkId(5), Implementation::ProtoNode(ResourceId::new()), 2);
+	let earlier_value = consumer_node.inputs()[1].input.clone();
+
+	let mut session = Session::with_peer(PeerId(1));
+	step(&mut session, add_network(5));
+	let added = step(
+		&mut session,
+		RegistryDelta::AddNode {
+			id: source,
+			node: source_node.clone(),
+		},
+	);
+	let deleted = step(&mut session, RegistryDelta::RemoveNode { id: source, snapshot: source_node });
+	session.move_head_to(added).expect("go back to before the deletion");
+	step(&mut session, RegistryDelta::AddNode { id: consumer, node: consumer_node });
+	let wire = RegistryDelta::ChangeNodeInput {
+		id: consumer,
+		index: 1,
+		new_input: NodeInput::Node { id: source, index: 0 },
+	};
+	step(&mut session, wire);
+
+	session.restore_interaction(deleted).expect("bring the deletion back");
+	let registry = session.retired_registry();
+	assert!(!registry.node_instances.contains_key(&source));
+	assert_eq!(registry.node_instances[&consumer].inputs()[1].input, earlier_value);
+}
+
+/// Bringing back a step that writes to a node the line never had reconnects an input naming that node to what history
+/// holds as its primary input, though the write leaves only a placeholder of it.
+#[test]
+fn bringing_back_a_step_reconnects_past_a_node_the_line_never_had() {
+	let (source, consumer) = (NodeId(1), NodeId(2));
+	let source_value = NodeInput::Value {
+		value: Value::from(serde_json::json!("under the source")),
+		exposed: false,
+	};
+	let mut source_node = Node::new(NetworkId(5), Implementation::ProtoNode(ResourceId::new()), 1);
+	source_node.inputs[0].input = source_value.clone();
+	let mut consumer_node = Node::new(NetworkId(5), Implementation::ProtoNode(ResourceId::new()), 1);
+	consumer_node.inputs[0].input = NodeInput::Node { id: source, index: 0 };
+
+	let mut session = Session::with_peer(PeerId(1));
+	let base = step(&mut session, add_network(5));
+	step(&mut session, RegistryDelta::AddNode { id: source, node: source_node });
+	session.commit_op_for_test(RegistryDelta::AddNode { id: consumer, node: consumer_node }).expect("commit");
+	let consumed = step(&mut session, change_node_attribute(source, "position", serde_json::json!(1)));
+	session.move_head_to(base).expect("go back to before the source");
+
+	session.restore_interaction(consumed).expect("bring the consumer back");
+	let registry = session.retired_registry();
+	assert!(registry.removed_nodes.get(&source).is_some_and(|tombstone| tombstone.placeholder));
+	assert_eq!(registry.node_instances[&consumer].inputs()[0].input, source_value);
+}
+
 /// Undo of a retired step names the person's latest step, not the device's. A fresh copy of the document under a new
 /// peer id still undoes what its user did from the old one, and nobody else's.
 #[test]
@@ -1011,8 +1158,38 @@ fn a_head_move_back_across_a_merge_drops_both_branches() {
 		assert!(moved.retired_registry().networks.contains_key(&NetworkId(kept)));
 		assert!(!moved.retired_registry().networks.contains_key(&NetworkId(dropped)));
 		let sibling = if target == host_step { guest_step } else { host_step };
-		assert!(matches!(moved.move_head_to(sibling), Err(CrdtError::NotAncestor(rev)) if rev == sibling));
+		moved.move_head_to(sibling).expect("the other side of the merge is a branch to move over to");
+		assert!(moved.retired_registry().networks.contains_key(&NetworkId(dropped)));
+		assert!(!moved.retired_registry().networks.contains_key(&NetworkId(kept)));
 	}
+}
+
+/// Moving the head back onto the line a dropped step left behind takes the document back to before the drop, and a
+/// follower takes the same move.
+#[test]
+fn a_head_move_returns_to_the_line_a_drop_left() {
+	let mut host = Session::with_peer(PeerId(1));
+	for id in 1..=3 {
+		host.commit_op_for_test(add_network(id)).expect("step");
+		host.mark_interaction_end(host.head_rev().expect("rev"));
+	}
+	let before = host.head_rev().expect("rev");
+	let mut follower = Session::load(PeerId(2), UserId(2), host.retired_registry().clone(), host.cloned_deltas(), host.head_rev(), Vec::new(), 0);
+	let second = host
+		.history()
+		.find(|delta| matches!(delta.kind, RegistryDelta::AddNetwork { id: NetworkId(2), .. }))
+		.expect("second")
+		.id;
+	let (dropped, _) = host.drop_interaction(second).expect("drop");
+	follower.apply_head_move(&dropped).expect("follow the drop");
+	assert!(!host.retired_registry().networks.contains_key(&NetworkId(2)));
+
+	let (back, touched) = host.move_head_to(before).expect("back to the line before the drop");
+	assert_eq!(host.head_rev(), Some(before));
+	assert!(host.retired_registry().networks.contains_key(&NetworkId(2)));
+	assert!(touched.networks.contains(&NetworkId(2)), "{touched:?}");
+	follower.apply_head_move(&back).expect("follow back");
+	assert_eq!(follower.retired_registry(), host.retired_registry());
 }
 
 /// A follower takes on the copies a move minted on top of its base and folds to the line they end.
@@ -1057,7 +1234,14 @@ fn a_malformed_head_move_changes_nothing() {
 	let copy = |counter, parent| Delta::new(parent, PeerId(1), crate::TimeStamp { counter, peer: PeerId(1) }, set_attribute("c", counter as u32), Vec::new());
 	let off_first = copy(50, Some(first));
 	let off_base_again = copy(51, Some(first));
+	let off_the_line = copy(52, Some(off_first.id));
 	for moved in [
+		// The copies start from a step not on the line being left.
+		crate::HeadMove {
+			from: Some(second),
+			head: Some(off_the_line.id),
+			copies: vec![off_the_line.clone()],
+		},
 		// The copies end somewhere other than the move's head.
 		crate::HeadMove {
 			from: Some(second),
@@ -1079,9 +1263,9 @@ fn a_malformed_head_move_changes_nothing() {
 	}
 }
 
-/// Peers hold the line up to where the head moved, so a silent undo must not reach behind it.
+/// The retirer publishes a head move only when it broadcasts it, while a follower holds the line it was sent.
 #[test]
-fn a_head_move_publishes_the_new_head() {
+fn a_followed_head_move_publishes_the_new_head() {
 	let mut host = Session::with_identity(PeerId(1), UserId(1));
 	let [_, second, third] = [("a", 1), ("b", 2), ("c", 3)].map(|(key, value)| {
 		host.commit_op_for_test(set_attribute(key, value)).expect("step");
@@ -1094,7 +1278,7 @@ fn a_head_move_publishes_the_new_head() {
 	guest.publish_up_to(third);
 
 	let (moved, _) = host.move_head_to(second).expect("move");
-	assert!(!host.can_undo(), "the step the room holds stays put");
+	assert!(host.can_undo(), "an unbroadcast move stays silently undoable");
 	guest.apply_head_move(&moved).expect("follow");
 	assert!(!guest.can_undo(), "the follower holds the same line");
 }

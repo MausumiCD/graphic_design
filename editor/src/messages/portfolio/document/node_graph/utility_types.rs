@@ -1,3 +1,4 @@
+use glam::IVec2;
 use graph_craft::document::NodeId;
 use graphene_std::{Type, simplify_identifier_name};
 
@@ -34,6 +35,8 @@ impl FrontendGraphDataType {
 			"Gradient" => Self::Gradient,
 			"String" => Self::Typography,
 			"f64" | "i64" | "bool" | "DVec2" | "DAffine2" => Self::Number,
+			// A generator draws pixels like an image, at whatever resolution is needed
+			"Generator" => Self::Raster,
 			raster if raster.starts_with("Raster") => Self::Raster,
 			_ => Self::General,
 		}
@@ -127,8 +130,9 @@ pub struct FrontendNodeType {
 pub struct DragStart {
 	pub start_x: f64,
 	pub start_y: f64,
-	pub round_x: i32,
-	pub round_y: i32,
+	/// How many grid cells the drag had come when the nodes were last stored where it put them.
+	#[cfg_attr(feature = "wasm", tsify(type = "[number, number]"))]
+	pub stored: IVec2,
 }
 
 #[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
@@ -209,29 +213,24 @@ pub struct NodeEvaluationError {
 }
 
 #[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
-#[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
-pub struct FrontendClickTargets {
-	#[serde(rename = "nodeClickTargets")]
-	pub node_click_targets: Vec<String>,
-	#[serde(rename = "layerClickTargets")]
-	pub layer_click_targets: Vec<String>,
-	#[serde(rename = "connectorClickTargets")]
-	pub connector_click_targets: Vec<String>,
-	#[serde(rename = "iconClickTargets")]
-	pub icon_click_targets: Vec<String>,
-	#[serde(rename = "allNodesBoundingBox")]
-	pub all_nodes_bounding_box: String,
-	#[serde(rename = "importExportNames")]
-	pub import_export_names: Vec<String>,
-}
-
-#[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Direction {
 	Up,
 	Down,
 	Left,
 	Right,
+}
+
+impl Direction {
+	/// The one grid cell step in this direction.
+	pub fn offset(self) -> IVec2 {
+		match self {
+			Direction::Up => IVec2::NEG_Y,
+			Direction::Down => IVec2::Y,
+			Direction::Left => IVec2::NEG_X,
+			Direction::Right => IVec2::X,
+		}
+	}
 }
 
 /// Another peer's pointer over the node graph, in viewport pixels.

@@ -1,5 +1,6 @@
 use crate::appearance::{Appearance, Cover, Coverage};
 use crate::effects::Effects;
+use crate::generator::Generator;
 use brush_types::Stroke;
 use core_types::bounds::{BoundingBox, RenderBoundingBox};
 use core_types::graphene_hash::CacheHash;
@@ -13,7 +14,7 @@ use dyn_any::DynAny;
 use glam::{DAffine2, DVec2};
 use raster_types::{CPU, GPU, Raster};
 pub use vector_types::Vector;
-use vector_types::vector::{Path, paths_from_item_attributes, paths_from_list_row_attributes};
+use vector_types::vector::{Path, no_paths, paths_from_item_attributes, paths_from_list_row_attributes};
 use vector_types::{Gradient, GradientSpread};
 
 /// The possible forms of graphical content that can be rendered by the Render node (to targets like SVG and raster) or another render boundary node.
@@ -27,6 +28,7 @@ pub enum Graphic {
 	RasterGPU(Item<Raster<GPU>>),
 	Color(Item<Color>),
 	Gradient(Item<Gradient>),
+	Generator(Item<Generator>),
 	Text(Item<String>),
 	NoneList(List<none::None>),
 	GraphicList(List<Graphic>),
@@ -35,6 +37,7 @@ pub enum Graphic {
 	RasterGPUList(List<Raster<GPU>>),
 	ColorList(List<Color>),
 	GradientList(List<Gradient>),
+	GeneratorList(List<Generator>),
 	TextList(List<String>),
 	StrokeList(List<Stroke>),
 }
@@ -135,6 +138,23 @@ impl From<Item<Gradient>> for Graphic {
 impl From<List<Gradient>> for Graphic {
 	fn from(gradient: List<Gradient>) -> Self {
 		Graphic::GradientList(gradient)
+	}
+}
+
+// Generator
+impl From<Generator> for Graphic {
+	fn from(generator: Generator) -> Self {
+		Graphic::Generator(Item::new_from_element(generator))
+	}
+}
+impl From<Item<Generator>> for Graphic {
+	fn from(generator: Item<Generator>) -> Self {
+		Graphic::Generator(generator)
+	}
+}
+impl From<List<Generator>> for Graphic {
+	fn from(generator: List<Generator>) -> Self {
+		Graphic::GeneratorList(generator)
 	}
 }
 
@@ -324,12 +344,14 @@ pub fn bake_transform_into_attributes(attributes: &mut ItemAttributeValues, tran
 			Graphic::RasterCPU(item) => bake_item_transform(item, transform),
 			Graphic::RasterGPU(item) => bake_item_transform(item, transform),
 			Graphic::Gradient(item) => bake_item_transform(item, transform),
+			Graphic::Generator(item) => bake_item_transform(item, transform),
 			Graphic::Text(item) => bake_item_transform(item, transform),
 			Graphic::GraphicList(list) => bake_list_transform(list, transform),
 			Graphic::VectorList(list) => bake_list_transform(list, transform),
 			Graphic::RasterCPUList(list) => bake_list_transform(list, transform),
 			Graphic::RasterGPUList(list) => bake_list_transform(list, transform),
 			Graphic::GradientList(list) => bake_list_transform(list, transform),
+			Graphic::GeneratorList(list) => bake_list_transform(list, transform),
 			Graphic::TextList(list) => bake_list_transform(list, transform),
 			Graphic::StrokeList(list) => bake_list_transform(list, transform),
 			// A color has no spatial extent, so there is no placement for a transform to move
@@ -388,6 +410,16 @@ impl TryFromGraphic for Gradient {
 		match graphic {
 			Graphic::Gradient(item) => Some(List::new_from_item(item)),
 			Graphic::GradientList(list) => Some(list),
+			_ => None,
+		}
+	}
+}
+
+impl TryFromGraphic for Generator {
+	fn try_from_graphic(graphic: Graphic) -> Option<List<Self>> {
+		match graphic {
+			Graphic::Generator(item) => Some(List::new_from_item(item)),
+			Graphic::GeneratorList(list) => Some(list),
 			_ => None,
 		}
 	}
@@ -457,6 +489,12 @@ impl IntoGraphicList for List<Color> {
 impl IntoGraphicList for List<Gradient> {
 	fn into_graphic_list(self) -> List<Graphic> {
 		List::new_from_element(Graphic::GradientList(self))
+	}
+}
+
+impl IntoGraphicList for List<Generator> {
+	fn into_graphic_list(self) -> List<Graphic> {
+		List::new_from_element(Graphic::GeneratorList(self))
 	}
 }
 
@@ -573,6 +611,7 @@ impl Graphic {
 			Graphic::RasterGPU(item) => item_clipped(item),
 			Graphic::Color(item) => item_clipped(item),
 			Graphic::Gradient(item) => item_clipped(item),
+			Graphic::Generator(item) => item_clipped(item),
 			Graphic::Text(item) => item_clipped(item),
 			Graphic::NoneList(list) => all_clipped(list),
 			Graphic::VectorList(list) => all_clipped(list),
@@ -581,17 +620,23 @@ impl Graphic {
 			Graphic::RasterGPUList(list) => all_clipped(list),
 			Graphic::ColorList(list) => all_clipped(list),
 			Graphic::GradientList(list) => all_clipped(list),
+			Graphic::GeneratorList(list) => all_clipped(list),
 			Graphic::TextList(list) => all_clipped(list),
 			Graphic::StrokeList(list) => all_clipped(list),
 		}
 	}
 
 	pub fn can_reduce_to_clip_path(&self) -> bool {
+		// Effects (like a mask, which shapes a clip) are more than an outline can express
 		match self {
-			Graphic::Vector(item) => vector_can_reduce_to_clip_path(item.attribute_cloned_or(ATTR_OPACITY, 1.), item.attribute::<Appearance>(ATTR_APPEARANCE)),
-			Graphic::VectorList(list) => {
-				(0..list.len()).all(|index| vector_can_reduce_to_clip_path(list.attribute_cloned_or(ATTR_OPACITY, index, 1.), list.attribute::<Appearance>(ATTR_APPEARANCE, index)))
+			Graphic::Vector(item) => {
+				item.attribute::<Effects>(ATTR_EFFECTS).is_none_or(Effects::change_nothing)
+					&& vector_can_reduce_to_clip_path(item.attribute_cloned_or(ATTR_OPACITY, 1.), item.attribute::<Appearance>(ATTR_APPEARANCE))
 			}
+			Graphic::VectorList(list) => (0..list.len()).all(|index| {
+				list.attribute::<Effects>(ATTR_EFFECTS, index).is_none_or(Effects::change_nothing)
+					&& vector_can_reduce_to_clip_path(list.attribute_cloned_or(ATTR_OPACITY, index, 1.), list.attribute::<Appearance>(ATTR_APPEARANCE, index))
+			}),
 			_ => false,
 		}
 	}
@@ -619,6 +664,7 @@ impl Graphic {
 			}
 			Graphic::RasterCPU(_) | Graphic::RasterCPUList(_) => false,
 			Graphic::RasterGPU(_) | Graphic::RasterGPUList(_) => false,
+			Graphic::Generator(_) | Graphic::GeneratorList(_) => false,
 			Graphic::Color(item) => item_opacity_is_full(item) && item.element().is_opaque(),
 			Graphic::ColorList(list) => !list.is_empty() && every_item_has_full_opacity(list) && list.iter_element_values().all(|color| color.is_opaque()),
 			// A `Clear` spread cuts off to transparency past the ends, leaving the rest of the region unpainted
@@ -665,9 +711,11 @@ impl Graphic {
 			// Their content is never inspected, so zeroed opacity is the only invisibility these can report
 			Graphic::RasterCPU(item) => item_opacity_is_zero(item),
 			Graphic::RasterGPU(item) => item_opacity_is_zero(item),
+			Graphic::Generator(item) => item_opacity_is_zero(item),
 			Graphic::Text(item) => item_opacity_is_zero(item),
 			Graphic::RasterCPUList(list) => every_item_has_zero_opacity(list),
 			Graphic::RasterGPUList(list) => every_item_has_zero_opacity(list),
+			Graphic::GeneratorList(list) => every_item_has_zero_opacity(list),
 			Graphic::TextList(list) => every_item_has_zero_opacity(list),
 			Graphic::StrokeList(list) => every_item_has_zero_opacity(list),
 		}
@@ -683,15 +731,32 @@ impl Graphic {
 		match self {
 			// A leaf always holds exactly one element, so only the none-typed content is truly empty
 			Graphic::None(_) | Graphic::NoneList(_) => true,
-			Graphic::Graphic(_) | Graphic::Vector(_) | Graphic::RasterCPU(_) | Graphic::RasterGPU(_) | Graphic::Color(_) | Graphic::Gradient(_) | Graphic::Text(_) => false,
+			Graphic::Graphic(_) | Graphic::Vector(_) | Graphic::RasterCPU(_) | Graphic::RasterGPU(_) | Graphic::Color(_) | Graphic::Gradient(_) | Graphic::Generator(_) | Graphic::Text(_) => false,
 			Graphic::GraphicList(list) => list.is_empty(),
 			Graphic::VectorList(list) => list.is_empty(),
 			Graphic::ColorList(list) => list.is_empty(),
 			Graphic::GradientList(list) => list.is_empty(),
+			Graphic::GeneratorList(list) => list.is_empty(),
 			Graphic::RasterCPUList(list) => list.is_empty(),
 			Graphic::RasterGPUList(list) => list.is_empty(),
 			Graphic::TextList(list) => list.is_empty(),
 			Graphic::StrokeList(list) => list.is_empty(),
+		}
+	}
+
+	/// Whether this graphic draws nothing at all, such as an empty list or an image without pixels.
+	pub fn draws_nothing(&self) -> bool {
+		use raster_types::Storage;
+
+		let no_pixels = |raster: &Raster<CPU>| raster.width == 0 || raster.height == 0;
+		match self {
+			Graphic::Graphic(item) => item.element().draws_nothing(),
+			Graphic::GraphicList(list) => list.iter_element_values().all(Graphic::draws_nothing),
+			Graphic::RasterCPU(item) => no_pixels(item.element()),
+			Graphic::RasterCPUList(list) => list.iter_element_values().all(no_pixels),
+			Graphic::RasterGPU(item) => item.element().is_empty(),
+			Graphic::RasterGPUList(list) => list.iter_element_values().all(Raster::<GPU>::is_empty),
+			graphic => graphic.is_empty(),
 		}
 	}
 }
@@ -809,6 +874,20 @@ pub fn vector_item_bounding_box(item: &Item<Vector>, transform: DAffine2, includ
 	}
 }
 
+/// The bounding box of a vector list's item in its own space, before its transform, with its stroke, which is the frame its effects relative to its extent take.
+pub fn vector_list_item_local_bounds(list: &List<Vector>, index: usize) -> Option<[DVec2; 2]> {
+	let stroke = list.attribute::<Appearance>(ATTR_APPEARANCE, index).and_then(Appearance::first_stroke_params);
+	let paths = paths_from_list_row_attributes(list, index).unwrap_or_else(|| no_paths());
+	list.element(index)?.stroke_inclusive_bounding_box_with_transform(paths, DAffine2::IDENTITY, stroke.as_ref())
+}
+
+/// The bounding box of a vector item in its own space, before its transform, with its stroke, which is the frame its effects relative to its extent take.
+pub fn vector_item_local_bounds(item: &Item<Vector>) -> Option<[DVec2; 2]> {
+	let stroke = item.attribute::<Appearance>(ATTR_APPEARANCE).and_then(Appearance::first_stroke_params);
+	let paths = paths_from_item_attributes(item).unwrap_or_else(|| no_paths());
+	item.element().stroke_inclusive_bounding_box_with_transform(paths, DAffine2::IDENTITY, stroke.as_ref())
+}
+
 /// Combined bounding box of a vector list's items, inflating each item by its appearance's stroke when `include_stroke`.
 pub fn vector_list_bounding_box(list: &List<Vector>, transform: DAffine2, include_stroke: bool) -> RenderBoundingBox {
 	let mut combined_bounds: Option<[DVec2; 2]> = None;
@@ -844,6 +923,7 @@ impl BoundingBox for Graphic {
 			Graphic::RasterGPU(item) => item.bounding_box(transform, include_stroke),
 			Graphic::Color(item) => item.bounding_box(transform, include_stroke),
 			Graphic::Gradient(item) => item.bounding_box(transform, include_stroke),
+			Graphic::Generator(item) => item.bounding_box(transform, include_stroke),
 			Graphic::Text(item) => item.bounding_box(transform, include_stroke),
 			Graphic::VectorList(list) => vector_list_bounding_box(list, transform, include_stroke),
 			Graphic::RasterCPUList(list) => list.bounding_box(transform, include_stroke),
@@ -851,6 +931,7 @@ impl BoundingBox for Graphic {
 			Graphic::GraphicList(list) => list.bounding_box(transform, include_stroke),
 			Graphic::ColorList(list) => list.bounding_box(transform, include_stroke),
 			Graphic::GradientList(list) => list.bounding_box(transform, include_stroke),
+			Graphic::GeneratorList(list) => list.bounding_box(transform, include_stroke),
 			Graphic::TextList(list) => list.bounding_box(transform, include_stroke),
 			Graphic::StrokeList(list) => list.bounding_box(transform, include_stroke),
 		}
@@ -865,6 +946,7 @@ impl BoundingBox for Graphic {
 			Graphic::RasterGPU(item) => item.thumbnail_bounding_box(transform, include_stroke),
 			Graphic::Color(item) => item.thumbnail_bounding_box(transform, include_stroke),
 			Graphic::Gradient(item) => item.thumbnail_bounding_box(transform, include_stroke),
+			Graphic::Generator(item) => item.thumbnail_bounding_box(transform, include_stroke),
 			Graphic::Text(item) => item.thumbnail_bounding_box(transform, include_stroke),
 			Graphic::VectorList(vector) => vector_list_bounding_box(vector, transform, include_stroke),
 			Graphic::RasterCPUList(raster) => raster.thumbnail_bounding_box(transform, include_stroke),
@@ -872,6 +954,7 @@ impl BoundingBox for Graphic {
 			Graphic::GraphicList(list) => list.thumbnail_bounding_box(transform, include_stroke),
 			Graphic::ColorList(color) => color.thumbnail_bounding_box(transform, include_stroke),
 			Graphic::GradientList(gradient) => gradient.thumbnail_bounding_box(transform, include_stroke),
+			Graphic::GeneratorList(generator) => generator.thumbnail_bounding_box(transform, include_stroke),
 			Graphic::TextList(list) => list.thumbnail_bounding_box(transform, include_stroke),
 			Graphic::StrokeList(list) => list.thumbnail_bounding_box(transform, include_stroke),
 		}

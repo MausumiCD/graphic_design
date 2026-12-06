@@ -20,11 +20,12 @@ use graph_craft::application_io::resource::{DataSource, Resource, ResourceId};
 use graph_craft::document::value::TaggedValue;
 use graph_craft::document::{DocumentNode, DocumentNodeImplementation, NodeId, NodeInput};
 use graph_craft::{Type, concrete, item};
+use graphene_std::WarpStyle;
 use graphene_std::animation::RealTimeMode;
 use graphene_std::color::SRGBA8;
 use graphene_std::raster::{
-	AdjustmentChannel, BlendMode, CellularDistanceFunction, CellularReturnType, Color, DesaturateMethod, DomainWarpType, FractalType, HueSaturationRange, NoiseType, RedGreenBlue, RelativeAbsolute,
-	SelectiveColorChoice, TonalRange,
+	AdjustmentChannel, BlendMode, CellularDistanceFunction, CellularReturnType, Color, DesaturateMethod, DomainWarpType, FractalType, HueSaturationRange, MandelbrotExterior, MandelbrotFractal,
+	MandelbrotInterior, NoiseType, RedGreenBlue, RelativeAbsolute, SelectiveColorChoice, TonalRange,
 };
 use graphene_std::raster_types::{CPU, GPU, Image, Raster};
 use graphene_std::text::{Font, TextAlign};
@@ -40,7 +41,8 @@ use graphene_std::vector::style::{
 	build_transform_with_y_preservation,
 };
 use graphene_std::vector::{QRCodeErrorCorrectionLevel, VectorModification};
-use graphene_std::{Artboard, GlowTechnique, Graphic, Vector};
+use graphene_std::{Artboard, BevelDirection, BevelStyle, BevelTechnique, BlendIfChannel, GlowSource, GlowTechnique, Graphic, MaskMode, MinimumMaximumMode, NoiseDistribution, Vector};
+use graphene_std::{DisplaceMode, RadialBlurMethod, WaveType};
 use graphene_std::{NodeParameter, ParameterRef};
 use math_parser::parser::{MessagePart, ParseError};
 use std::path::PathBuf;
@@ -268,10 +270,18 @@ impl SliderRange {
 	fn value(self, position: f64) -> f64 {
 		(self.min + position * (self.max - self.min)).clamp(self.min, self.max)
 	}
+
+	/// The `value` moved into the bounds by whole periods of their width, for a periodic number like an angle.
+	fn wrapped(self, value: f64) -> f64 {
+		if (self.min..=self.max).contains(&value) {
+			return value;
+		}
+		self.min + (value - self.min).rem_euclid(self.max - self.min)
+	}
 }
 
 /// The number a parameter's definition gives it by default, which a slider's double-click restores.
-fn definition_default_number(parameter_widgets_info: &ParameterWidgetsInfo) -> Option<f64> {
+pub(crate) fn definition_default_number(parameter_widgets_info: &ParameterWidgetsInfo) -> Option<f64> {
 	let identifier = parameter_widgets_info
 		.network_interface
 		.reference(&parameter_widgets_info.node_id, parameter_widgets_info.selection_network_path)?;
@@ -334,7 +344,7 @@ pub(crate) fn inspector_row_from_type(node_id: NodeId, index: usize, ty: &Type, 
 		match (number_input.min, number_input.max) {
 			(Some(min), Some(max)) if fixed_extent && min.is_finite() && max.is_finite() && min < max => {
 				let default = definition_default_number(&default_info);
-				range_slider_widget(default_info, number_input.mode_increment(), SliderRange { min, max, default }).into()
+				slider_widget(default_info, number_input.mode_increment(), SliderRange { min, max, default }).into()
 			}
 			_ => number_widget(default_info, number_input).into(),
 		}
@@ -384,10 +394,11 @@ pub(crate) fn inspector_row_from_type(node_id: NodeId, index: usize, ty: &Type, 
 					true => text_area_widget(default_info).into(),
 					false => text_widget(default_info).into(),
 				},
-				Some(x) if id_is::<DVec2>(x) => vec2_widget(default_info, "X", "Y", unit.unwrap_or(""), None, false),
-				Some(x) if id_is::<DAffine2>(x) => transform_widget(default_info, &mut extra_widgets),
+				Some(x) if id_is::<DVec2>(x) => vec2_widget(default_info, "X", "Y", unit.unwrap_or(""), None, false, false),
+				Some(x) if id_is::<DAffine2>(x) => transform_widget(default_info, unit, &mut extra_widgets),
 				Some(x) if id_is::<Color>(x) => color_widget(default_info, ColorInput::default().allow_none(false)),
 				Some(x) if id_is::<Gradient>(x) => color_widget(default_info, ColorInput::default().allow_none(false)),
+				Some(x) if id_is::<Graphic>(x) => color_widget(default_info, ColorInput::default()),
 				// ============
 				// STRUCT TYPES
 				// ============
@@ -419,6 +430,9 @@ pub(crate) fn inspector_row_from_type(node_id: NodeId, index: usize, ty: &Type, 
 				Some(x) if id_is::<CellularDistanceFunction>(x) => enum_choice::<CellularDistanceFunction>().for_socket(default_info).disabled(false).inspector_row(),
 				Some(x) if id_is::<CellularReturnType>(x) => enum_choice::<CellularReturnType>().for_socket(default_info).disabled(false).inspector_row(),
 				Some(x) if id_is::<DomainWarpType>(x) => enum_choice::<DomainWarpType>().for_socket(default_info).disabled(false).inspector_row(),
+				Some(x) if id_is::<MandelbrotFractal>(x) => enum_choice::<MandelbrotFractal>().for_socket(default_info).inspector_row(),
+				Some(x) if id_is::<MandelbrotExterior>(x) => enum_choice::<MandelbrotExterior>().for_socket(default_info).inspector_row(),
+				Some(x) if id_is::<MandelbrotInterior>(x) => enum_choice::<MandelbrotInterior>().for_socket(default_info).inspector_row(),
 				Some(x) if id_is::<RelativeAbsolute>(x) => enum_choice::<RelativeAbsolute>().for_socket(default_info).disabled(false).inspector_row(),
 				Some(x) if id_is::<TonalRange>(x) => enum_choice::<TonalRange>().for_socket(default_info).disabled(false).inspector_row(),
 				Some(x) if id_is::<AdjustmentChannel>(x) => enum_choice::<AdjustmentChannel>().for_socket(default_info).disabled(false).inspector_row(),
@@ -439,6 +453,18 @@ pub(crate) fn inspector_row_from_type(node_id: NodeId, index: usize, ty: &Type, 
 				Some(x) if id_is::<CentroidType>(x) => enum_choice::<CentroidType>().for_socket(default_info).inspector_row(),
 				Some(x) if id_is::<DesaturateMethod>(x) => enum_choice::<DesaturateMethod>().for_socket(default_info).inspector_row(),
 				Some(x) if id_is::<GlowTechnique>(x) => enum_choice::<GlowTechnique>().for_socket(default_info).inspector_row(),
+				Some(x) if id_is::<GlowSource>(x) => enum_choice::<GlowSource>().for_socket(default_info).inspector_row(),
+				Some(x) if id_is::<MaskMode>(x) => enum_choice::<MaskMode>().for_socket(default_info).inspector_row(),
+				Some(x) if id_is::<MinimumMaximumMode>(x) => enum_choice::<MinimumMaximumMode>().for_socket(default_info).inspector_row(),
+				Some(x) if id_is::<BevelStyle>(x) => enum_choice::<BevelStyle>().for_socket(default_info).inspector_row(),
+				Some(x) if id_is::<RadialBlurMethod>(x) => enum_choice::<RadialBlurMethod>().for_socket(default_info).inspector_row(),
+				Some(x) if id_is::<WarpStyle>(x) => enum_choice::<WarpStyle>().for_socket(default_info).inspector_row(),
+				Some(x) if id_is::<WaveType>(x) => enum_choice::<WaveType>().for_socket(default_info).inspector_row(),
+				Some(x) if id_is::<DisplaceMode>(x) => enum_choice::<DisplaceMode>().for_socket(default_info).inspector_row(),
+				Some(x) if id_is::<BevelDirection>(x) => enum_choice::<BevelDirection>().for_socket(default_info).inspector_row(),
+				Some(x) if id_is::<BevelTechnique>(x) => enum_choice::<BevelTechnique>().for_socket(default_info).inspector_row(),
+				Some(x) if id_is::<NoiseDistribution>(x) => enum_choice::<NoiseDistribution>().for_socket(default_info).inspector_row(),
+				Some(x) if id_is::<BlendIfChannel>(x) => enum_choice::<BlendIfChannel>().for_socket(default_info).inspector_row(),
 				Some(x) if id_is::<QRCodeErrorCorrectionLevel>(x) => enum_choice::<QRCodeErrorCorrectionLevel>().for_socket(default_info).inspector_row(),
 				Some(x) if id_is::<ScaleType>(x) => enum_choice::<ScaleType>().for_socket(default_info).inspector_row(),
 				Some(x) if id_is::<InterpolationDistribution>(x) => enum_choice::<InterpolationDistribution>().for_socket(default_info).inspector_row(),
@@ -769,8 +795,10 @@ pub fn footprint_widget(parameter_widgets_info: ParameterWidgetsInfo, extra_widg
 	last.clone()
 }
 
-pub fn transform_widget(parameter_widgets_info: ParameterWidgetsInfo, extra_widgets: &mut Vec<LayoutGroup>) -> LayoutGroup {
+/// The X, Y, rotation, W, and H of a transform input. W and H show as a multiplier, or with the parameter's `size_unit` (like " px") where it declares one, for a transform scaling a shape of unit size.
+pub fn transform_widget(parameter_widgets_info: ParameterWidgetsInfo, size_unit: Option<&str>, extra_widgets: &mut Vec<LayoutGroup>) -> LayoutGroup {
 	let ParameterWidgetsInfo { document_node, node_id, index, .. } = parameter_widgets_info;
+	let size_unit = size_unit.unwrap_or("x");
 
 	let mut location_widgets = start_widgets(&parameter_widgets_info);
 	location_widgets.push(Separator::new(SeparatorStyle::Unrelated).widget_instance());
@@ -837,7 +865,7 @@ pub fn transform_widget(parameter_widgets_info: ParameterWidgetsInfo, extra_widg
 		scale_widgets.extend_from_slice(&[
 			NumberInput::new(Some(scale.x))
 				.label("W")
-				.unit("x")
+				.unit(size_unit)
 				.on_update(update_value_at_index(
 					move |w: &NumberInput| {
 						let transform = DAffine2::from_scale_angle_translation(DVec2::new(w.value.unwrap_or(scale.x), scale.y), rotation, translation) * skew_matrix;
@@ -851,7 +879,7 @@ pub fn transform_widget(parameter_widgets_info: ParameterWidgetsInfo, extra_widg
 			Separator::new(SeparatorStyle::Related).widget_instance(),
 			NumberInput::new(Some(scale.y))
 				.label("H")
-				.unit("x")
+				.unit(size_unit)
 				.on_update(update_value_at_index(
 					move |h: &NumberInput| {
 						let transform = DAffine2::from_scale_angle_translation(DVec2::new(scale.x, h.value.unwrap_or(scale.y)), rotation, translation) * skew_matrix;
@@ -877,7 +905,7 @@ pub fn transform_widget(parameter_widgets_info: ParameterWidgetsInfo, extra_widg
 	}
 }
 
-pub fn vec2_widget(parameter_widgets_info: ParameterWidgetsInfo, x: &str, y: &str, unit: &str, min: Option<f64>, is_integer: bool) -> LayoutGroup {
+pub fn vec2_widget(parameter_widgets_info: ParameterWidgetsInfo, x: &str, y: &str, unit: &str, min: Option<f64>, is_integer: bool, disabled: bool) -> LayoutGroup {
 	let mut widgets = start_widgets(&parameter_widgets_info);
 
 	let Some(input) = parameter_widgets_info.input() else {
@@ -894,6 +922,7 @@ pub fn vec2_widget(parameter_widgets_info: ParameterWidgetsInfo, x: &str, y: &st
 					.min(min.unwrap_or(-((1_u64 << f64::MANTISSA_DIGITS) as f64)))
 					.max((1_u64 << f64::MANTISSA_DIGITS) as f64)
 					.is_integer(is_integer)
+					.disabled(disabled)
 					.on_update(parameter_widgets_info.update_value(move |input: &NumberInput| TaggedValue::DVec2(DVec2::new(input.value.unwrap(), dvec2.y))))
 					.on_commit(commit_value)
 					.widget_instance(),
@@ -904,6 +933,7 @@ pub fn vec2_widget(parameter_widgets_info: ParameterWidgetsInfo, x: &str, y: &st
 					.min(min.unwrap_or(-((1_u64 << f64::MANTISSA_DIGITS) as f64)))
 					.max((1_u64 << f64::MANTISSA_DIGITS) as f64)
 					.is_integer(is_integer)
+					.disabled(disabled)
 					.on_update(parameter_widgets_info.update_value(move |input: &NumberInput| TaggedValue::DVec2(DVec2::new(dvec2.x, input.value.unwrap()))))
 					.on_commit(commit_value)
 					.widget_instance(),
@@ -918,6 +948,7 @@ pub fn vec2_widget(parameter_widgets_info: ParameterWidgetsInfo, x: &str, y: &st
 					.min(min.unwrap_or(-((1_u64 << f64::MANTISSA_DIGITS) as f64)))
 					.max((1_u64 << f64::MANTISSA_DIGITS) as f64)
 					.is_integer(is_integer)
+					.disabled(disabled)
 					.on_update(parameter_widgets_info.update_value(move |input: &NumberInput| TaggedValue::DVec2(DVec2::new(input.value.unwrap(), value))))
 					.on_commit(commit_value)
 					.widget_instance(),
@@ -928,6 +959,7 @@ pub fn vec2_widget(parameter_widgets_info: ParameterWidgetsInfo, x: &str, y: &st
 					.min(min.unwrap_or(-((1_u64 << f64::MANTISSA_DIGITS) as f64)))
 					.max((1_u64 << f64::MANTISSA_DIGITS) as f64)
 					.is_integer(is_integer)
+					.disabled(disabled)
 					.on_update(parameter_widgets_info.update_value(move |input: &NumberInput| TaggedValue::DVec2(DVec2::new(value, input.value.unwrap()))))
 					.on_commit(commit_value)
 					.widget_instance(),
@@ -1191,7 +1223,7 @@ pub fn optional_f64_widget(parameter_widgets_info: ParameterWidgetsInfo, bool_in
 
 	let number_props = number_props.disabled(enabled == Some(false));
 	let mut widgets = match slider {
-		Some(slider) => range_slider_widget(parameter_widgets_info, number_props, slider),
+		Some(slider) => slider_widget(parameter_widgets_info, number_props, slider),
 		None => number_widget(parameter_widgets_info, number_props),
 	};
 
@@ -1305,7 +1337,7 @@ pub fn blend_mode_widget(parameter_widgets_info: ParameterWidgetsInfo) -> Layout
 		return LayoutGroup::row(vec![]);
 	};
 	if let Some(&TaggedValue::BlendMode(blend_mode)) = input.as_non_exposed_value() {
-		let entries = BlendMode::list_svg_subset()
+		let entries = BlendMode::list()
 			.iter()
 			.map(|category| {
 				category
@@ -1322,9 +1354,7 @@ pub fn blend_mode_widget(parameter_widgets_info: ParameterWidgetsInfo) -> Layout
 
 		widgets.extend_from_slice(&[
 			Separator::new(SeparatorStyle::Unrelated).widget_instance(),
-			DropdownInput::new(entries)
-				.selected_index(blend_mode.index_in_list_svg_subset().map(|index| index as u32))
-				.widget_instance(),
+			DropdownInput::new(entries).selected_index(blend_mode.index_in_list().map(|index| index as u32)).widget_instance(),
 		]);
 	}
 	LayoutGroup::row(widgets).with_tooltip_description("Formula used for blending.")
@@ -1637,6 +1667,38 @@ pub fn query_node_and_input_info<'a>(node_id: NodeId, input_index: usize, contex
 	Ok((document_node, name, description))
 }
 
+/// Whether a Mandelbrot node's exterior or interior has tendrils or rays for Frequency to set, which a wired one may.
+pub fn query_mandelbrot_tendrils_or_rays(node_id: NodeId, context: &NodeInspectorContext) -> Result<bool, String> {
+	let document_node = get_document_node(node_id, context)?;
+
+	let exterior = document_node.inputs.iter().find_map(|input| match input.as_value() {
+		Some(&TaggedValue::MandelbrotExterior(exterior)) => Some(exterior),
+		_ => None,
+	});
+	let interior = document_node.inputs.iter().find_map(|input| match input.as_value() {
+		Some(&TaggedValue::MandelbrotInterior(interior)) => Some(interior),
+		_ => None,
+	});
+
+	let exterior_uses_frequency = matches!(exterior, None | Some(MandelbrotExterior::Tendrils | MandelbrotExterior::Rays));
+	let interior_uses_frequency = matches!(interior, None | Some(MandelbrotInterior::Rays));
+	Ok(exterior_uses_frequency || interior_uses_frequency)
+}
+
+/// A Mandelbrot node's Mandelbrot-to-Julia percentage, unless it's wired.
+pub fn query_mandelbrot_to_julia(node_id: NodeId, context: &NodeInspectorContext) -> Result<Option<f64>, String> {
+	let document_node = get_document_node(node_id, context)?;
+	Ok(
+		match document_node
+			.input(graphene_std::raster_nodes::std_nodes::mandelbrot::MandelbrotToJuliaInput)
+			.and_then(|input| input.as_value())
+		{
+			Some(&TaggedValue::Number(percent)) => Some(percent),
+			_ => None,
+		},
+	)
+}
+
 pub fn query_noise_pattern_state(node_id: NodeId, context: &NodeInspectorContext) -> Result<(bool, bool, bool, bool, bool, bool), String> {
 	let document_node = get_document_node(node_id, context)?;
 	let current_noise_type = document_node.inputs.iter().find_map(|input| match input.as_value() {
@@ -1853,6 +1915,8 @@ pub(crate) fn levels_inspector(node_id: NodeId, context: &mut NodeInspectorConte
 enum MarkerScale {
 	/// A 0..100 percentage, placed linearly.
 	Percent,
+	/// A 0..100 percentage of a channel's 256 levels, placed linearly and shown to a tenth, which tells neighboring levels apart.
+	LevelPercent,
 	/// A gamma of 0.01..9.99 running from 9.99 at the left to 0.01 at the right, logarithmic on each side of the 1 at its center.
 	Gamma,
 	/// A hue of 0..360 degrees, placed linearly on a track that wraps around.
@@ -1862,7 +1926,7 @@ enum MarkerScale {
 impl MarkerScale {
 	fn position(self, value: f64) -> f64 {
 		match self {
-			Self::Percent => value / 100.,
+			Self::Percent | Self::LevelPercent => value / 100.,
 			Self::Gamma if value >= 1. => 0.5 - 0.5 * value.log10() / 9.99_f64.log10(),
 			Self::Gamma => 0.5 + 0.5 * value.log10() / 0.01_f64.log10(),
 			Self::Degrees => {
@@ -1876,7 +1940,7 @@ impl MarkerScale {
 
 	fn value(self, position: f64) -> f64 {
 		match self {
-			Self::Percent => (position * 100.).clamp(0., 100.),
+			Self::Percent | Self::LevelPercent => (position * 100.).clamp(0., 100.),
 			Self::Gamma if position <= 0.5 => 9.99_f64.powf(1. - 2. * position).clamp(1., 9.99),
 			Self::Gamma => 0.01_f64.powf(2. * position - 1.).clamp(0.01, 1.),
 			Self::Degrees => (position * 360.).clamp(0., 360.),
@@ -1886,6 +1950,7 @@ impl MarkerScale {
 	fn number_input(self) -> NumberInput {
 		match self {
 			Self::Percent => NumberInput::default().mode_increment().unit("%").min(0.).max(100.).display_decimal_places(0),
+			Self::LevelPercent => NumberInput::default().mode_increment().unit("%").min(0.).max(100.).display_decimal_places(1),
 			Self::Gamma => NumberInput::default().mode_increment().min(0.01).max(9.99).display_decimal_places(2),
 			Self::Degrees => NumberInput::default().mode_increment().unit("°").min(0.).max(360.).display_decimal_places(0),
 		}
@@ -1910,6 +1975,8 @@ struct SliderSectionParam {
 	dash_to_next: bool,
 	/// Whether the marker takes its scale position within the span between its neighbors rather than the whole track, following them as they move.
 	between_neighbors: bool,
+	/// How the marker and the next parameter's marker may pass each other (see [`overlap_bounds`]).
+	overlap_next: MarkerOverlap,
 }
 
 impl SliderSectionParam {
@@ -1922,6 +1989,7 @@ impl SliderSectionParam {
 			pair_with_next: false,
 			dash_to_next: false,
 			between_neighbors: false,
+			overlap_next: MarkerOverlap::Never,
 		}
 	}
 
@@ -1939,11 +2007,52 @@ impl SliderSectionParam {
 		self.dash_to_next = true;
 		self
 	}
+
+	fn overlap_next(mut self, overlap: MarkerOverlap) -> Self {
+		self.overlap_next = overlap;
+		self
+	}
+}
+
+/// The span the marker at `index` may move within where markers may overlap their next (see [`MarkerOverlap`]).
+fn overlap_bounds(positions: &[f64], overlaps_next: &[MarkerOverlap], index: usize) -> (f64, f64) {
+	let overlap = |i: Option<usize>| i.and_then(|i| overlaps_next.get(i)).copied().unwrap_or_default();
+	let position = |i: Option<usize>| i.and_then(|i| positions.get(i)).copied();
+	let (previous, before_previous, next, after_next) = (index.checked_sub(1), index.checked_sub(2), Some(index + 1), Some(index + 2));
+	let mut lower = 0_f64;
+	let mut upper = 1_f64;
+
+	// A neighbor bounds the marker unless they overlap
+	if overlap(previous) == MarkerOverlap::Never
+		&& let Some(previous) = position(previous)
+	{
+		lower = lower.max(previous);
+	}
+	if overlap(Some(index)) == MarkerOverlap::Never
+		&& let Some(next) = position(next)
+	{
+		upper = upper.min(next);
+	}
+
+	// Past a neighbor overlapping only its next, the marker beyond bounds it too, unless either overlaps freely
+	let bounds_beyond = |near: MarkerOverlap, far: MarkerOverlap| (near == MarkerOverlap::NextOnly || far == MarkerOverlap::NextOnly) && near != MarkerOverlap::Freely && far != MarkerOverlap::Freely;
+	if bounds_beyond(overlap(previous), overlap(before_previous))
+		&& let Some(before_previous) = position(before_previous)
+	{
+		lower = lower.max(before_previous);
+	}
+	if bounds_beyond(overlap(Some(index)), overlap(next))
+		&& let Some(after_next) = position(after_next)
+	{
+		upper = upper.min(after_next);
+	}
+
+	(lower, upper)
 }
 
 /// Append a section of related parameters as rows: a shared slider over `track` (with one marker per non-exposed parameter) sits on the first non-exposed row
 /// alongside its 60px number input, and the remaining non-exposed rows show only their 60px number input. Exposed parameters render as the standard exposed-row display.
-/// Marker positions are clamped to non-decreasing display order so they never visually cross even if the underlying values do.
+/// Marker positions are clamped to non-decreasing display order so they never visually cross even if the underlying values do, except where they may overlap.
 fn build_shared_slider_section(node_id: NodeId, context: &mut NodeInspectorContext, track: &Gradient, params: &[SliderSectionParam], layout: &mut Vec<LayoutGroup>) {
 	// Snapshot exposure and values before the mutable-borrow loop
 	let exposure_and_value: Vec<(bool, f64)> = match get_document_node(node_id, context) {
@@ -1971,6 +2080,7 @@ fn build_shared_slider_section(node_id: NodeId, context: &mut NodeInspectorConte
 	let mut marker_scales = Vec::new();
 	let mut marker_positions = Vec::new();
 	let mut marker_between = Vec::new();
+	let mut marker_overlaps = Vec::new();
 	let mut marker_colors_and_links = Vec::new();
 	for (i, param) in params.iter().enumerate() {
 		let (exposed, value) = exposure_and_value[i];
@@ -1983,13 +2093,21 @@ fn build_shared_slider_section(node_id: NodeId, context: &mut NodeInspectorConte
 		marker_default_positions.push(param.scale.position(param.default_value));
 		marker_scales.push(param.scale);
 		marker_between.push(param.between_neighbors);
+		marker_overlaps.push(if next_has_marker { param.overlap_next } else { MarkerOverlap::Never });
 		marker_colors_and_links.push((param.handle_color, param.pair_with_next && next_has_marker, param.dash_to_next && next_has_marker));
 	}
 
 	// Enforce non-decreasing order so markers never visually cross, matching the node's algorithm where shadows takes precedence.
 	// A marker placed between its neighbors bounds nothing here and instead takes its scale position within their settled span.
 	let cyclic = params.iter().any(|param| param.scale.cyclic());
-	if !cyclic {
+	let overlapping = marker_overlaps.iter().any(|&overlap| overlap != MarkerOverlap::Never);
+	if overlapping {
+		// Markers allowed to overlap are held only past those they can't pass, each bounded by markers earlier in the list
+		for i in 0..marker_positions.len() {
+			let (lower, _) = overlap_bounds(&marker_positions, &marker_overlaps, i);
+			marker_positions[i] = marker_positions[i].max(lower);
+		}
+	} else if !cyclic {
 		let mut floor = 0.;
 		for (position, &between) in marker_positions.iter_mut().zip(&marker_between) {
 			if between {
@@ -2010,8 +2128,8 @@ fn build_shared_slider_section(node_id: NodeId, context: &mut NodeInspectorConte
 	let slider_markers: Vec<SliderMarker> = marker_positions
 		.iter()
 		.zip(&marker_colors_and_links)
-		.zip(&marker_between)
-		.map(|((&position, &(handle_color, paired, dashed)), &between)| {
+		.zip(marker_between.iter().zip(&marker_overlaps))
+		.map(|((&position, &(handle_color, paired, dashed)), (&between, &overlap))| {
 			let mut marker = SliderMarker::new(position, 0.5, handle_color);
 			if paired {
 				marker = marker.pair_with_next();
@@ -2022,6 +2140,7 @@ fn build_shared_slider_section(node_id: NodeId, context: &mut NodeInspectorConte
 			if between {
 				marker = marker.between_neighbors();
 			}
+			marker = marker.overlap_next(overlap);
 			marker
 		})
 		.collect();
@@ -2043,6 +2162,7 @@ fn build_shared_slider_section(node_id: NodeId, context: &mut NodeInspectorConte
 				let marker_scales = marker_scales.clone();
 				let marker_positions = marker_positions.clone();
 				let marker_between = marker_between.clone();
+				let marker_overlaps = marker_overlaps.clone();
 				move |update: &SliderInputUpdate| {
 					let i = match update {
 						SliderInputUpdate::MoveMarker { index, .. } | SliderInputUpdate::ResetMarker { index } => *index as usize,
@@ -2057,8 +2177,13 @@ fn build_shared_slider_section(node_id: NodeId, context: &mut NodeInspectorConte
 					// The span the marker's scale maps onto: its neighbors' positions when placed between them, otherwise the track between the
 					// nearest markers that bound it, which a marker placed between its neighbors never does
 					let bounding = |j: usize| between || !marker_between[j];
-					let left = (0..i).rev().find(|&j| bounding(j)).map_or(0., |j| marker_positions[j]);
-					let right = (i + 1..marker_positions.len()).find(|&j| bounding(j)).map_or(1., |j| marker_positions[j]);
+					let (left, right) = if overlapping {
+						overlap_bounds(&marker_positions, &marker_overlaps, i)
+					} else {
+						let left = (0..i).rev().find(|&j| bounding(j)).map_or(0., |j| marker_positions[j]);
+						let right = (i + 1..marker_positions.len()).find(|&j| bounding(j)).map_or(1., |j| marker_positions[j]);
+						(left, right)
+					};
 
 					let scale_position = match update {
 						SliderInputUpdate::MoveMarker { position, .. } if between => {
@@ -2338,13 +2463,14 @@ fn value_slider(
 }
 
 /// A row with a range slider and a 60px number input for the number at `parameter_widgets_info`. The slider's 0..1 position maps
-/// to the number through `position_of` and `value_at`, and double-click restores `default`.
+/// to the number through `position_of` and `value_at`, a typed number is stored as `typed_value` gives it, and double-click restores `default`.
 fn slider_row(
 	parameter_widgets_info: ParameterWidgetsInfo,
 	number_props: NumberInput,
 	default: Option<f64>,
 	position_of: impl Fn(f64) -> f64,
 	value_at: impl Fn(f64) -> f64 + 'static + Send + Sync,
+	typed_value: impl Fn(f64) -> f64 + 'static + Send + Sync,
 ) -> Vec<WidgetInstance> {
 	let mut widgets = start_widgets(&parameter_widgets_info);
 
@@ -2377,7 +2503,7 @@ fn slider_row(
 		number_props
 			.value(Some(current))
 			.sizing(WidgetSizing::fixed(60))
-			.on_update(update_value_at_index(move |x: &NumberInput| tagged_value(x.value.unwrap_or_default()), node_id, index))
+			.on_update(update_value_at_index(move |x: &NumberInput| tagged_value(typed_value(x.value.unwrap_or_default())), node_id, index))
 			.on_commit(commit_value)
 			.widget_instance(),
 	]);
@@ -2386,13 +2512,26 @@ fn slider_row(
 }
 
 /// A slider row running linearly across `slider`'s bounds.
-pub(crate) fn range_slider_widget(parameter_widgets_info: ParameterWidgetsInfo, number_props: NumberInput, slider: SliderRange) -> Vec<WidgetInstance> {
+pub(crate) fn slider_widget(parameter_widgets_info: ParameterWidgetsInfo, number_props: NumberInput, slider: SliderRange) -> Vec<WidgetInstance> {
 	slider_row(
 		parameter_widgets_info,
 		number_props,
 		slider.default,
 		move |value| slider.position(value),
 		move |position| slider.value(position),
+		|value| value,
+	)
+}
+
+/// A slider row running linearly across `slider`'s bounds for a periodic number like an angle, which wraps a typed number past either end back into them.
+pub(crate) fn wrapping_slider_widget(parameter_widgets_info: ParameterWidgetsInfo, number_props: NumberInput, slider: SliderRange) -> Vec<WidgetInstance> {
+	slider_row(
+		parameter_widgets_info,
+		number_props,
+		slider.default,
+		move |value| slider.position(slider.wrapped(value)),
+		move |position| slider.value(position),
+		move |value| slider.wrapped(value),
 	)
 }
 
@@ -2469,6 +2608,105 @@ pub(crate) fn threshold_inspector(node_id: NodeId, context: &mut NodeInspectorCo
 	layout
 }
 
+pub(crate) fn blend_if_inspector(node_id: NodeId, context: &mut NodeInspectorContext) -> Vec<LayoutGroup> {
+	use graphene_std::blending_nodes::blend_if::blend_if::*;
+
+	let channel = enum_choice::<BlendIfChannel>()
+		.for_socket(ParameterWidgetsInfo::new(node_id, ChannelInput, true, context))
+		.inspector_row();
+
+	let channel_value = match get_document_node(node_id, context).ok().and_then(|document_node| document_node.input_value(ChannelInput).cloned()) {
+		Some(TaggedValue::BlendIfChannel(channel)) => channel,
+		_ => BlendIfChannel::Gray,
+	};
+	let ([content, underlying], track_color): ([[ParameterRef; 4]; 2], Color) = match channel_value {
+		BlendIfChannel::Gray => (
+			[
+				[
+					ContentFalloffStartInput.into(),
+					ContentRangeStartInput.into(),
+					ContentRangeEndInput.into(),
+					ContentFalloffEndInput.into(),
+				],
+				[
+					UnderlyingFalloffStartInput.into(),
+					UnderlyingRangeStartInput.into(),
+					UnderlyingRangeEndInput.into(),
+					UnderlyingFalloffEndInput.into(),
+				],
+			],
+			Color::WHITE,
+		),
+		BlendIfChannel::Red => (
+			[
+				[
+					RedContentFalloffStartInput.into(),
+					RedContentRangeStartInput.into(),
+					RedContentRangeEndInput.into(),
+					RedContentFalloffEndInput.into(),
+				],
+				[
+					RedUnderlyingFalloffStartInput.into(),
+					RedUnderlyingRangeStartInput.into(),
+					RedUnderlyingRangeEndInput.into(),
+					RedUnderlyingFalloffEndInput.into(),
+				],
+			],
+			Color::RED,
+		),
+		BlendIfChannel::Green => (
+			[
+				[
+					GreenContentFalloffStartInput.into(),
+					GreenContentRangeStartInput.into(),
+					GreenContentRangeEndInput.into(),
+					GreenContentFalloffEndInput.into(),
+				],
+				[
+					GreenUnderlyingFalloffStartInput.into(),
+					GreenUnderlyingRangeStartInput.into(),
+					GreenUnderlyingRangeEndInput.into(),
+					GreenUnderlyingFalloffEndInput.into(),
+				],
+			],
+			Color::GREEN,
+		),
+		BlendIfChannel::Blue => (
+			[
+				[
+					BlueContentFalloffStartInput.into(),
+					BlueContentRangeStartInput.into(),
+					BlueContentRangeEndInput.into(),
+					BlueContentFalloffEndInput.into(),
+				],
+				[
+					BlueUnderlyingFalloffStartInput.into(),
+					BlueUnderlyingRangeStartInput.into(),
+					BlueUnderlyingRangeEndInput.into(),
+					BlueUnderlyingFalloffEndInput.into(),
+				],
+			],
+			Color::BLUE,
+		),
+	};
+
+	// Each side's range runs along its channel's levels as a black split handle joined to a white one, with the fully shown range dashed between them
+	let track = Gradient::from(vec![Color::BLACK, track_color]);
+	let mut layout = vec![channel];
+	for [falloff_start, range_start, range_end, falloff_end] in [content, underlying] {
+		let params = [
+			SliderSectionParam::new(falloff_start, Color::BLACK, 0., MarkerScale::LevelPercent).pair_with_next(),
+			SliderSectionParam::new(range_start, Color::BLACK, 0., MarkerScale::LevelPercent)
+				.dash_to_next()
+				.overlap_next(MarkerOverlap::Freely),
+			SliderSectionParam::new(range_end, Color::WHITE, 100., MarkerScale::LevelPercent).pair_with_next(),
+			SliderSectionParam::new(falloff_end, Color::WHITE, 100., MarkerScale::LevelPercent),
+		];
+		build_shared_slider_section(node_id, context, &track, &params, &mut layout);
+	}
+	layout
+}
+
 pub(crate) fn vibrance_inspector(node_id: NodeId, context: &mut NodeInspectorContext) -> Vec<LayoutGroup> {
 	use graphene_std::raster::vibrance::*;
 
@@ -2478,8 +2716,8 @@ pub(crate) fn vibrance_inspector(node_id: NodeId, context: &mut NodeInspectorCon
 		max: 100.,
 		default: Some(0.),
 	};
-	let vibrance = range_slider_widget(ParameterWidgetsInfo::new(node_id, VibranceInput, true, context), number_input.clone(), slider);
-	let saturation = range_slider_widget(ParameterWidgetsInfo::new(node_id, SaturationInput, true, context), number_input, slider);
+	let vibrance = slider_widget(ParameterWidgetsInfo::new(node_id, VibranceInput, true, context), number_input.clone(), slider);
+	let saturation = slider_widget(ParameterWidgetsInfo::new(node_id, SaturationInput, true, context), number_input, slider);
 
 	vec![LayoutGroup::row(vibrance), LayoutGroup::row(saturation)]
 }
@@ -2721,10 +2959,10 @@ pub(crate) fn grid_inspector(node_id: NodeId, context: &mut NodeInspectorContext
 				ParameterWidgetsInfo::new(node_id, SpacingInput, true, context),
 				NumberInput::default().label("H").min(0.).unit(" px"),
 			));
-			let angles = vec2_widget(ParameterWidgetsInfo::new(node_id, AnglesInput, true, context), "", "", "°", None, false);
+			let angles = vec2_widget(ParameterWidgetsInfo::new(node_id, AnglesInput, true, context), "", "", "°", None, false, false);
 			widgets.extend([spacing, angles]);
 		} else {
-			let spacing = vec2_widget(ParameterWidgetsInfo::new(node_id, SpacingInput, true, context), "W", "H", " px", Some(0.), false);
+			let spacing = vec2_widget(ParameterWidgetsInfo::new(node_id, SpacingInput, true, context), "W", "H", " px", Some(0.), false, false);
 			widgets.push(spacing);
 		}
 	}
@@ -2839,7 +3077,7 @@ pub(crate) fn sample_polyline_inspector(node_id: NodeId, context: &mut NodeInspe
 pub(crate) fn exposure_inspector(node_id: NodeId, context: &mut NodeInspectorContext) -> Vec<LayoutGroup> {
 	use graphene_std::raster::exposure::*;
 
-	let exposure = range_slider_widget(
+	let exposure = slider_widget(
 		ParameterWidgetsInfo::new(node_id, ExposureInput, true, context),
 		NumberInput::default().min(-20.).max(20.),
 		SliderRange {
@@ -2848,7 +3086,7 @@ pub(crate) fn exposure_inspector(node_id: NodeId, context: &mut NodeInspectorCon
 			default: Some(0.),
 		},
 	);
-	let offset = range_slider_widget(
+	let offset = slider_widget(
 		ParameterWidgetsInfo::new(node_id, OffsetInput, true, context),
 		NumberInput::default().min(-0.5).max(0.5),
 		SliderRange {
@@ -2864,6 +3102,7 @@ pub(crate) fn exposure_inspector(node_id: NodeId, context: &mut NodeInspectorCon
 		Some(1.),
 		|gamma| MarkerScale::Gamma.position(gamma),
 		|position| MarkerScale::Gamma.value(position),
+		|gamma| gamma,
 	);
 
 	vec![LayoutGroup::row(exposure), LayoutGroup::row(offset), LayoutGroup::row(gamma_correction)]
@@ -3698,6 +3937,61 @@ pub fn offset_path_inspector(node_id: NodeId, context: &mut NodeInspectorContext
 	let miter_limit = number_widget(ParameterWidgetsInfo::new(node_id, MiterLimitInput, true, context), number_input);
 
 	vec![LayoutGroup::row(distance), join, LayoutGroup::row(miter_limit)]
+}
+
+pub(crate) fn sharpen_inspector(node_id: NodeId, context: &mut NodeInspectorContext) -> Vec<LayoutGroup> {
+	use graphene_std::blending_nodes::filters::sharpen::*;
+
+	// Edges Only compares against the four nearest neighbors in place of the blur, so it doesn't read the radius
+	let edges_only = get_document_node(node_id, context)
+		.ok()
+		.and_then(|document_node| document_node.input(EdgesOnlyInput).and_then(|input| input.as_value()))
+		.is_some_and(|tagged| matches!(tagged, TaggedValue::Bool(true)));
+
+	let number_input = NumberInput::default().mode_range().unit("%").min(0.).range_max(Some(500.));
+	let amount = number_widget(ParameterWidgetsInfo::new(node_id, AmountInput, true, context), number_input);
+
+	let number_input = NumberInput::default().mode_range().unit(" px").min(0.).range_max(Some(250.)).disabled(edges_only);
+	let radius = number_widget(ParameterWidgetsInfo::new(node_id, RadiusInput, true, context), number_input);
+
+	let number_input = NumberInput::default().mode_range().min(0.).range_max(Some(255.));
+	let threshold = number_widget(ParameterWidgetsInfo::new(node_id, ThresholdInput, true, context), number_input);
+
+	let edges_only = bool_widget(ParameterWidgetsInfo::new(node_id, EdgesOnlyInput, true, context), CheckboxInput::default());
+
+	vec![LayoutGroup::row(amount), LayoutGroup::row(radius), LayoutGroup::row(threshold), LayoutGroup::row(edges_only)]
+}
+
+pub(crate) fn displace_inspector(node_id: NodeId, context: &mut NodeInspectorContext) -> Vec<LayoutGroup> {
+	use graphene_std::blending_nodes::distortions::displace::*;
+
+	// Each mode shows only the maps and distances it reads, and a wired mode shows both sets
+	let mode = match get_document_node(node_id, context).ok().and_then(|document_node| document_node.input_value(ModeInput)) {
+		Some(TaggedValue::DisplaceMode(mode)) => Some(*mode),
+		_ => None,
+	};
+
+	let mut layout = vec![enum_choice::<DisplaceMode>().for_socket(ParameterWidgetsInfo::new(node_id, ModeInput, true, context)).inspector_row()];
+	if !matches!(mode, Some(DisplaceMode::XAndY)) {
+		layout.push(color_widget(ParameterWidgetsInfo::new(node_id, DisplacementInput, true, context), ColorInput::default()));
+
+		let number_input = NumberInput::default().mode_range().unit("°").range_min(Some(-180.)).range_max(Some(180.));
+		layout.push(LayoutGroup::row(number_widget(ParameterWidgetsInfo::new(node_id, AngleInput, true, context), number_input)));
+
+		let number_input = NumberInput::default().unit(" px");
+		layout.push(LayoutGroup::row(number_widget(ParameterWidgetsInfo::new(node_id, DistanceInput, true, context), number_input)));
+	}
+	if !matches!(mode, Some(DisplaceMode::Angle)) {
+		layout.push(color_widget(ParameterWidgetsInfo::new(node_id, XDisplacementInput, true, context), ColorInput::default()));
+		layout.push(color_widget(ParameterWidgetsInfo::new(node_id, YDisplacementInput, true, context), ColorInput::default()));
+		layout.push(vec2_widget(ParameterWidgetsInfo::new(node_id, OffsetInput, true, context), "X", "Y", " px", None, false, false));
+	}
+
+	let edge_mode = enum_choice::<GradientSpread>()
+		.for_socket(ParameterWidgetsInfo::new(node_id, EdgeModeInput, true, context))
+		.inspector_row();
+	layout.push(edge_mode);
+	layout
 }
 
 pub struct ParameterWidgetsInfo<'a> {

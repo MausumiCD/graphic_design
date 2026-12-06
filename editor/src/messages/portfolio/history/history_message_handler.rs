@@ -30,6 +30,8 @@ pub struct HistoryMessageHandler {
 	expanded: BTreeSet<Rev>,
 	limit: usize,
 	following: Option<Rev>,
+	/// The head last sent, to stop following a branch once the head moves.
+	seen_head: Option<Rev>,
 	last_sent: Option<u64>,
 }
 
@@ -66,6 +68,9 @@ impl MessageHandler<HistoryMessage, HistoryMessageContext<'_>> for HistoryMessag
 			}
 			HistoryMessage::LoadMore => self.limit = self.limit.max(PAGE) + PAGE,
 			HistoryMessage::Follow { id } => self.following = id.as_deref().and_then(parse_rev),
+			HistoryMessage::Preview { id } => responses.add(DocumentMessage::PreviewHistoryStep {
+				rev: id.as_deref().and_then(parse_rev),
+			}),
 			HistoryMessage::RetirePending => {
 				let Some(document) = context.active_document_id.and_then(|id| context.documents.get_mut(&id)) else {
 					return;
@@ -76,11 +81,13 @@ impl MessageHandler<HistoryMessage, HistoryMessageContext<'_>> for HistoryMessag
 			}
 			HistoryMessage::GoBack { id } => {
 				let Some((gdd, rev)) = active_storage(&context).zip(parse_rev(&id)) else { return };
+				responses.add(DocumentMessage::PreviewHistoryStep { rev: None });
 				match place(gdd.session(), rev) {
 					Some(Place::Undone(steps)) => (0..steps).for_each(|_| responses.add(DocumentMessage::Redo)),
 					Some(Place::Line(0)) => {}
 					Some(Place::Line(_)) => responses.add(DocumentMessage::ChangeHistoryLine { rev, change: LineChange::MoveHead }),
-					None => log::warn!("The History panel asked to go to {rev:?}, which is not on the head's line"),
+					None if gdd.session().delta(rev).is_some() => responses.add(DocumentMessage::ChangeHistoryLine { rev, change: LineChange::MoveHead }),
+					None => log::warn!("The History panel went back to a step not in history"),
 				}
 			}
 			HistoryMessage::RemoveStep { id } => {
@@ -90,6 +97,7 @@ impl MessageHandler<HistoryMessage, HistoryMessageContext<'_>> for HistoryMessag
 			}
 			HistoryMessage::BringBack { id } => {
 				let Some((gdd, rev)) = active_storage(&context).zip(parse_rev(&id)) else { return };
+				responses.add(DocumentMessage::PreviewHistoryStep { rev: None });
 				match place(gdd.session(), rev) {
 					Some(Place::Undone(steps)) => (0..steps).for_each(|_| responses.add(DocumentMessage::Redo)),
 					Some(Place::Line(_)) => {}
@@ -121,18 +129,26 @@ impl HistoryMessageHandler {
 	fn send(&mut self, context: &HistoryMessageContext, responses: &mut VecDeque<Message>) {
 		let document = context.active_document_id.and_then(|id| context.documents.get(&id));
 		let gdd = document.and_then(|document| document.storage());
-		if self.following.is_some_and(|tip| gdd.is_none_or(|gdd| gdd.session().delta(tip).is_none())) {
+		let head = gdd.and_then(|gdd| gdd.session().head_rev());
+		let followed_tip_gone = self.following.is_some_and(|tip| gdd.is_none_or(|gdd| gdd.session().delta(tip).is_none()));
+		if followed_tip_gone || head != self.seen_head {
 			self.following = None;
 		}
+		self.seen_head = head;
+
+		let previewing = document.and_then(|document| document.previewed_history_step());
 		let limit = self.limit.max(PAGE);
-		let fingerprint = fingerprint(context.active_document_id, gdd, limit, &self.expanded, self.following);
+		let fingerprint = fingerprint(context.active_document_id, gdd, limit, &self.expanded, self.following, previewing);
 		if self.last_sent == Some(fingerprint) {
 			return;
 		}
 		self.last_sent = Some(fingerprint);
 		let state = document
 			.zip(gdd)
-			.map(|(document, gdd)| panel_state(gdd, document.declarations(), limit, &self.expanded, self.following))
+			.map(|(document, gdd)| HistoryPanelState {
+				previewing: previewing.map(|rev| rev.to_string()),
+				..panel_state(gdd, document.declarations(), limit, &self.expanded, self.following)
+			})
 			.unwrap_or_default();
 		responses.add(FrontendMessage::UpdateHistoryPanel { state });
 	}
@@ -151,7 +167,7 @@ fn parse_rev(id: &str) -> Option<Rev> {
 }
 
 /// Where an interaction sits relative to the head.
-enum Place {
+pub(crate) enum Place {
 	/// On the head's line, this many interactions back.
 	Line(usize),
 	/// Undone above the head, this many redos forward.
@@ -159,7 +175,7 @@ enum Place {
 }
 
 /// Where `rev` is relative to the head. `None` for a step on a branch.
-fn place(session: &Session, rev: Rev) -> Option<Place> {
+pub(crate) fn place(session: &Session, rev: Rev) -> Option<Place> {
 	let head = session.head_rev();
 	let (kept, _) = line(session, head, None, usize::MAX);
 	if let Some(steps) = interactions(&kept).iter().position(|group| group[0].id == rev) {
@@ -174,9 +190,9 @@ fn place(session: &Session, rev: Rev) -> Option<Place> {
 }
 
 /// A hash of the panel's inputs, cheap enough for every frame.
-fn fingerprint(document_id: Option<DocumentId>, gdd: Option<&GddV1>, limit: usize, expanded: &BTreeSet<Rev>, following: Option<Rev>) -> u64 {
+fn fingerprint(document_id: Option<DocumentId>, gdd: Option<&GddV1>, limit: usize, expanded: &BTreeSet<Rev>, following: Option<Rev>, previewing: Option<Rev>) -> u64 {
 	let mut hasher = std::collections::hash_map::DefaultHasher::new();
-	(document_id, limit, expanded, following).hash(&mut hasher);
+	(document_id, limit, expanded, following, previewing).hash(&mut hasher);
 	if let Some(gdd) = gdd {
 		let session = gdd.session();
 		(session.history_len(), session.head_rev(), session.redo_stack(), session.hot_log().len(), session.pending_action()).hash(&mut hasher);
@@ -241,6 +257,7 @@ fn panel_state(gdd: &GddV1, declarations: &Declarations, limit: usize, expanded:
 		progress: progress_rows(session, &people, &names),
 		more,
 		following: following.map(|tip| tip.to_string()),
+		previewing: None,
 		collaborating,
 	}
 }
@@ -827,5 +844,149 @@ mod tests {
 		assert_eq!(rows[0].label, "Drew an Ellipse");
 		assert!(rows[0].undone, "the ellipse stays on the panel, undone");
 		assert!(rows[1].head);
+	}
+
+	/// Bringing a deletion back onto a stack that grew on the deleted layer since removes the layer and reconnects the
+	/// newer one to what was below it, rather than leaving it on nothing.
+	#[tokio::test]
+	async fn bringing_a_deletion_back_onto_a_grown_stack_reconnects_it() {
+		use crate::test_utils::test_prelude::*;
+
+		async fn close_step(editor: &mut EditorTestUtils) {
+			editor.handle_message(DocumentMessage::StartTransaction).await;
+			editor.handle_message(DocumentMessage::EndTransaction).await;
+			editor.active_document_mut().retire_storage_interaction();
+		}
+		fn panel_rows(editor: &EditorTestUtils, following: Option<Rev>) -> Vec<HistoryRow> {
+			let document = editor.active_document();
+			let gdd = document.storage().expect("every document has a working copy");
+			panel_state(gdd, document.declarations(), PAGE, &BTreeSet::new(), following).rows
+		}
+
+		let mut editor = EditorTestUtils::create();
+		editor.new_document().await;
+		editor.drag_tool(ToolType::Rectangle, 0., 0., 100., 100., ModifierKeys::empty()).await;
+		editor.drag_tool(ToolType::Ellipse, 150., 0., 250., 100., ModifierKeys::empty()).await;
+		close_step(&mut editor).await;
+		let ellipse = editor
+			.active_document()
+			.network_interface
+			.selected_nodes()
+			.selected_layers(editor.active_document().metadata())
+			.next()
+			.expect("the ellipse is selected");
+		editor.handle_message(NodeGraphMessage::DeleteSelectedNodes { delete_children: true }).await;
+		close_step(&mut editor).await;
+
+		let rows = panel_rows(&editor, None);
+		editor.handle_message(HistoryMessage::GoBack { id: rows[1].id.clone() }).await;
+		editor.drag_tool(ToolType::Rectangle, 300., 0., 350., 50., ModifierKeys::empty()).await;
+		close_step(&mut editor).await;
+
+		let branch = panel_rows(&editor, None).into_iter().flat_map(|row| row.branches).next().expect("the deletion is left on a branch");
+		let deletion = panel_rows(&editor, parse_rev(&branch.id)).into_iter().find(|row| row.abandoned).expect("the deletion is off the line");
+		editor.handle_message(HistoryMessage::BringBack { id: deletion.id }).await;
+
+		let document = editor.active_document();
+		let layers: Vec<_> = document.metadata().all_layers().collect();
+		assert!(!layers.contains(&ellipse), "the deletion took the ellipse");
+		assert_eq!(layers.len(), 2, "both rectangles are still drawn: {layers:?}");
+		let violations = document.network_interface.validate_invariants();
+		assert!(violations.is_empty(), "{violations:#?}");
+	}
+
+	fn layer_count(editor: &crate::test_utils::EditorTestUtils) -> usize {
+		editor.active_document().metadata().all_layers().count()
+	}
+
+	#[tokio::test]
+	async fn removing_a_step_and_then_an_earlier_one_reopens() {
+		use crate::messages::portfolio::document::utility_types::network_interface::storage_metadata::build_interface_from_storage;
+
+		let mut editor = three_rectangles().await;
+		let second = rows(&editor)[1].id.clone();
+		editor.handle_message(HistoryMessage::RemoveStep { id: second }).await;
+		// The first rectangle's step brought the layer subgraph the third one is built from
+		let first = rows(&editor).into_iter().rfind(|row| row.label.contains("Rectangle")).expect("the first rectangle").id;
+		editor.handle_message(HistoryMessage::RemoveStep { id: first }).await;
+		assert_eq!(layer_count(&editor), 1);
+		let violations = editor.active_document().network_interface.validate_invariants();
+		assert!(violations.is_empty(), "{violations:#?}");
+
+		let document = editor.active_document();
+		let gdd = document.storage().expect("every document has a working copy").clone();
+		let registry = gdd.registry().clone();
+		let (working, layout) = gdd.into_storage();
+		let reopened = document_format::GddV1::open_in(working, layout).await.expect("reopen");
+		assert_eq!(reopened.registry(), &registry);
+		let (network, nodes, networks) = reopened.registry().to_runtime_with_full_metadata(document.declarations(), reopened.blobs()).expect("convert");
+		let interface = build_interface_from_storage(network, nodes, networks);
+		let violations = interface.validate_invariants();
+		assert!(violations.is_empty(), "{violations:#?}");
+	}
+
+	#[tokio::test]
+	async fn removing_a_step_is_undone_and_redone_like_any_other() {
+		let mut editor = three_rectangles().await;
+		let second = rows(&editor)[1].id.clone();
+		editor.handle_message(HistoryMessage::RemoveStep { id: second }).await;
+		assert_eq!(layer_count(&editor), 2);
+
+		editor.handle_message(DocumentMessage::DocumentHistoryBackward).await;
+		assert_eq!(layer_count(&editor), 3, "undo brings the removed rectangle back");
+		editor.handle_message(DocumentMessage::DocumentHistoryForward).await;
+		assert_eq!(layer_count(&editor), 2, "redo removes it again");
+		editor.handle_message(DocumentMessage::DocumentHistoryBackward).await;
+		assert_eq!(layer_count(&editor), 3, "and undo takes the removal back again");
+	}
+
+	#[tokio::test]
+	async fn undo_continues_past_a_taken_back_head_move() {
+		let mut editor = three_rectangles().await;
+		let first = rows(&editor)[2].id.clone();
+		editor.handle_message(HistoryMessage::GoBack { id: first }).await;
+		assert_eq!(layer_count(&editor), 1);
+
+		editor.handle_message(DocumentMessage::DocumentHistoryBackward).await;
+		assert_eq!(layer_count(&editor), 3, "undo takes the head move back");
+		editor.handle_message(DocumentMessage::DocumentHistoryBackward).await;
+		assert_eq!(layer_count(&editor), 2, "and then undoes the third rectangle");
+	}
+
+	#[tokio::test]
+	async fn previewing_a_step_shows_it_until_the_preview_ends_without_changing_history() {
+		let mut editor = three_rectangles().await;
+		let before = rows(&editor);
+		let first = before[2].id.clone();
+
+		editor.handle_message(HistoryMessage::Preview { id: Some(first.clone()) }).await;
+		assert_eq!(layer_count(&editor), 1, "the first rectangle's step shows one rectangle");
+		assert_eq!(editor.active_document().previewed_history_step(), parse_rev(&first));
+
+		editor.handle_message(HistoryMessage::Preview { id: None }).await;
+		assert_eq!(layer_count(&editor), 3);
+		assert_eq!(editor.active_document().previewed_history_step(), None);
+		assert_eq!(rows(&editor), before, "previewing leaves history as it was");
+	}
+
+	#[tokio::test]
+	async fn editing_while_previewing_continues_from_the_previewed_step() {
+		use crate::test_utils::test_prelude::*;
+
+		let mut editor = three_rectangles().await;
+		let first = rows(&editor)[2].id.clone();
+
+		editor.handle_message(HistoryMessage::Preview { id: Some(first.clone()) }).await;
+		editor.drag_tool(ToolType::Ellipse, 0., 150., 100., 250., ModifierKeys::empty()).await;
+		editor.active_document_mut().retire_storage_interaction();
+
+		assert_eq!(editor.active_document().previewed_history_step(), None);
+		assert_eq!(layer_count(&editor), 2, "the ellipse is drawn next to the first rectangle only");
+		let rows = rows(&editor);
+		assert_eq!(rows[0].label, "Drew an Ellipse");
+		let previewed = rows.iter().find(|row| row.id == first).expect("the previewed step is on the line");
+		assert_eq!(previewed.branches.len(), 1, "the steps after it stay as a branch");
+		let violations = editor.active_document().network_interface.validate_invariants();
+		assert!(violations.is_empty(), "{violations:#?}");
 	}
 }

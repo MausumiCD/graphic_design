@@ -1,12 +1,12 @@
 use super::IconName;
 use super::utility_types::{MouseCursorIcon, PersistedState, RenderStatus};
 use crate::messages::app_window::app_window_message_handler::AppWindowPlatform;
-use crate::messages::frontend::utility_types::{DocumentInfo, EyedropperPreviewImage, FileDialogOptions, FileFilter, FileType, RasterizedImage};
+use crate::messages::frontend::utility_types::{DocumentInfo, EyedropperPreviewImage, FileDialogOptions, FileFilter, RasterizedImage};
 use crate::messages::input_mapper::utility_types::misc::ActionShortcut;
 use crate::messages::layout::utility_types::math_expression::MathExpressionCompletions;
 use crate::messages::layout::utility_types::widget_prelude::*;
 use crate::messages::portfolio::document::node_graph::utility_types::{
-	BoxSelection, ContextMenuInformation, FrontendClickTargets, FrontendGraphInput, FrontendGraphOutput, FrontendNode, FrontendNodeType, FrontendRemoteCursor, NodeGraphErrorDiagnostic,
+	BoxSelection, ContextMenuInformation, FrontendGraphInput, FrontendGraphOutput, FrontendNode, FrontendNodeType, FrontendRemoteCursor, NodeGraphErrorDiagnostic,
 };
 use crate::messages::portfolio::document::utility_types::nodes::{LayerPanelEntry, LayerStructureEntry};
 use crate::messages::portfolio::document::utility_types::wires::{WirePath, WirePathUpdate};
@@ -106,13 +106,6 @@ pub enum FrontendMessage {
 		filters: Vec<FileFilter>,
 		content: serde_bytes::ByteBuf,
 	},
-	TriggerExportImage {
-		svg: String,
-		name: String,
-		#[serde(rename = "fileType")]
-		file_type: FileType,
-		size: (f64, f64),
-	},
 	TriggerFetchAndOpenDocument {
 		name: String,
 		filename: String,
@@ -193,22 +186,15 @@ pub enum FrontendMessage {
 		#[serde(rename = "box")]
 		box_selection: Option<BoxSelection>,
 	},
-	UpdateDocumentCursors {
+	UpdateRemoteCursors {
 		cursors: Vec<FrontendRemoteCursor>,
 	},
 	UpdateHistoryPanel {
 		state: crate::messages::portfolio::history::utility_types::HistoryPanelState,
 	},
-	UpdateNodeGraphCursors {
-		cursors: Vec<FrontendRemoteCursor>,
-	},
 	UpdateContextMenuInformation {
 		#[serde(rename = "contextMenuInformation")]
 		context_menu_information: Option<ContextMenuInformation>,
-	},
-	UpdateClickTargets {
-		#[serde(rename = "clickTargets")]
-		click_targets: Option<FrontendClickTargets>,
 	},
 	UpdateGraphViewOverlay {
 		open: bool,
@@ -339,10 +325,6 @@ pub enum FrontendMessage {
 	UpdateNodeGraphTransform {
 		translation: (f64, f64),
 		scale: f64,
-	},
-	UpdateNodeThumbnail {
-		id: NodeId,
-		value: String,
 	},
 	ClearNodeThumbnails {
 		ids: Vec<NodeId>,

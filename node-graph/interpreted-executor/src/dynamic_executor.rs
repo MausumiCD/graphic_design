@@ -3,35 +3,41 @@ use core_types::{NodeError, Poll, SourceId, WasmNotSend};
 use graph_craft::Type;
 use graph_craft::document::value::{TaggedValue, UpcastNode};
 use graph_craft::document::{NodeId, NodeNetwork};
-use graph_craft::graphene_compiler::Executor;
 use graph_craft::proto::{Any, AnyInput, ConstructionArgs, GraphError, NodeContainer, ProtoNetwork, ProtoNode, SharedNode, SharedNodeContainer, TypeErasedBox, TypeErasedNode, TypingContext};
 use graph_craft::proto::{GraphErrorType, GraphErrors};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 /// An executor of a node graph that does not require an online compilation server, and instead uses `Box<dyn ...>`.
 #[derive(Clone)]
 pub struct DynamicExecutor {
-	output: NodeId,
 	/// Stores all of the dynamic node structs.
 	tree: BorrowTree,
 	/// Stores the types of the proto nodes.
 	typing_context: TypingContext,
-	// This allows us to keep the nodes around for one more frame which is used for introspection
-	orphaned_nodes: HashSet<NodeId>,
-	sources: Vec<SourceId>,
+	/// The outputs of the networks, kept alive by the executor as long as there are handles to them.
+	outputs: Vec<Weak<NodeId>>,
+	type_deltas: TypeDeltaCollector,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OutputHandle(Arc<NodeId>);
+
+impl OutputHandle {
+	pub fn node(&self) -> NodeId {
+		*self.0
+	}
 }
 
 impl Default for DynamicExecutor {
 	fn default() -> Self {
 		Self {
-			output: Default::default(),
 			tree: Default::default(),
 			typing_context: TypingContext::new(&node_registry::NODE_REGISTRY),
-			orphaned_nodes: HashSet::new(),
-			sources: Vec::new(),
+			outputs: Vec::new(),
+			type_deltas: Default::default(),
 		}
 	}
 }
@@ -51,31 +57,43 @@ pub struct ResolvedDocumentNodeTypesDelta {
 }
 
 impl DynamicExecutor {
-	pub fn new(proto_network: ProtoNetwork) -> Result<Self, GraphErrors> {
-		let mut typing_context = TypingContext::new(&node_registry::NODE_REGISTRY);
-		typing_context.update(&proto_network)?;
-		let output = proto_network.output;
-		let sources = proto_network.source_ids().copied().collect();
-		let tree = BorrowTree::new(proto_network, &typing_context)?;
-
-		Ok(Self {
-			tree,
-			output,
-			typing_context,
-			orphaned_nodes: HashSet::new(),
-			sources,
-		})
+	pub fn sources(&self) -> impl Iterator<Item = &SourceId> {
+		self.tree.sources.iter().map(|(_, source)| source)
 	}
 
-	pub fn sources(&self) -> &[SourceId] {
-		&self.sources
-	}
-
-	/// Updates the existing [`BorrowTree`] to reflect the new [`ProtoNetwork`], reusing nodes where possible.
+	/// Adds the [`ProtoNetwork`] to the existing [`BorrowTree`], reusing nodes where possible.
 	#[cfg_attr(debug_assertions, inline(never))]
-	pub fn update(&mut self, proto_network: ProtoNetwork) -> Result<ResolvedDocumentNodeTypesDelta, (ResolvedDocumentNodeTypesDelta, GraphErrors)> {
-		self.output = proto_network.output;
-		self.typing_context.update(&proto_network).map_err(|e| {
+	pub fn insert(&mut self, proto_network: ProtoNetwork) -> Result<OutputHandle, GraphErrors> {
+		let output = self.insert_nodes(proto_network)?;
+		self.free_orphaned_nodes();
+		Ok(output)
+	}
+
+	pub fn replace(&mut self, output: OutputHandle, proto_network: ProtoNetwork) -> Result<OutputHandle, GraphErrors> {
+		let inserted = self.insert_nodes(proto_network)?;
+		let Some(replaced) = Arc::into_inner(output.0) else { return Ok(inserted) };
+		let live: Vec<NodeId> = self.outputs.iter().filter_map(Weak::upgrade).map(|output| *output).collect();
+		let mut pending = vec![replaced];
+		while let Some(node) = pending.pop() {
+			let Some((container, _, inputs)) = self.tree.nodes.get(&node) else { continue };
+			if Arc::strong_count(container) > 1 || live.contains(&node) {
+				continue;
+			}
+			pending.extend(inputs.iter());
+			if let Some(path) = self.tree.free_node(node) {
+				self.type_deltas.remove(path);
+			}
+			self.typing_context.remove_inference(node);
+		}
+		Ok(inserted)
+	}
+
+	pub fn take_type_deltas(&mut self) -> Option<ResolvedDocumentNodeTypesDelta> {
+		self.type_deltas.take()
+	}
+
+	fn insert_nodes(&mut self, proto_network: ProtoNetwork) -> Result<OutputHandle, GraphErrors> {
+		self.typing_context.update(&proto_network).inspect_err(|_| {
 			// If there is an error then get types that have been resolved before the error
 			let add = proto_network
 				.nodes
@@ -93,44 +111,63 @@ impl DynamicExecutor {
 					)
 				})
 				.collect::<Vec<_>>();
-			(ResolvedDocumentNodeTypesDelta { add, remove: Vec::new() }, e)
+			self.type_deltas.add(add);
 		})?;
 
-		self.sources = proto_network.source_ids().copied().collect();
-		let (add, orphaned) = self.tree.update(proto_network, &self.typing_context).map_err(|e| (ResolvedDocumentNodeTypesDelta::default(), e))?;
-		let old_to_remove = core::mem::replace(&mut self.orphaned_nodes, orphaned);
-		let mut remove = Vec::with_capacity(old_to_remove.len() - self.orphaned_nodes.len().min(old_to_remove.len()));
-		for node_id in old_to_remove {
-			if self.orphaned_nodes.contains(&node_id) {
-				let path = self.tree.free_node(node_id);
-				self.typing_context.remove_inference(node_id);
-				if let Some(path) = path {
-					remove.push(path);
-				}
-			}
-		}
-		let add = self.document_node_types(add.into_iter()).collect();
-		Ok(ResolvedDocumentNodeTypesDelta { add, remove })
+		let output = proto_network.output;
+
+		let add = self.tree.update(proto_network, &self.typing_context)?;
+
+		self.outputs.retain(|output| output.strong_count() > 0);
+		let held = self.outputs.iter().filter_map(Weak::upgrade).find(|held| **held == output);
+		let output = held.unwrap_or_else(|| {
+			let output = Arc::new(output);
+			self.outputs.push(Arc::downgrade(&output));
+			output
+		});
+
+		self.type_deltas.add(self.tree.node_types(add.into_iter()));
+		Ok(OutputHandle(output))
 	}
 
-	pub fn input_type(&self) -> Option<Type> {
-		self.typing_context.type_of(self.output).map(|node_io| node_io.call_argument.clone())
+	fn free_orphaned_nodes(&mut self) {
+		let mut kept = HashSet::new();
+		let mut pending: Vec<NodeId> = self.outputs.iter().filter_map(Weak::upgrade).map(|output| *output).collect();
+		while let Some(node) = pending.pop() {
+			if kept.insert(node)
+				&& let Some((_, _, inputs)) = self.tree.nodes.get(&node)
+			{
+				pending.extend(inputs.iter());
+			}
+		}
+		let orphaned: Vec<NodeId> = self.tree.nodes.keys().filter(|node| !kept.contains(node)).copied().collect();
+		for node_id in orphaned {
+			let path = self.tree.free_node(node_id);
+			self.typing_context.remove_inference(node_id);
+			if let Some(path) = path {
+				self.type_deltas.remove(path);
+			}
+		}
+	}
+
+	pub fn execute<I: 'static + WasmNotSend>(&self, output: &OutputHandle, input: I) -> Result<Poll<TaggedValue>, Box<dyn Error>> {
+		self.tree.eval_tagged_value(output.node(), &input).map_err(|error| error.into())
+	}
+
+	pub fn input_type(&self, output: &OutputHandle) -> Option<Type> {
+		self.typing_context.type_of(output.node()).map(|node_io| node_io.call_argument.clone())
 	}
 
 	pub fn tree(&self) -> &BorrowTree {
 		&self.tree
 	}
 
-	pub fn output(&self) -> NodeId {
-		self.output
-	}
-
-	pub fn output_type(&self) -> Option<Type> {
-		self.typing_context.type_of(self.output).map(|node_io| node_io.return_value.clone())
+	pub fn output_type(&self, output: &OutputHandle) -> Option<Type> {
+		self.typing_context.type_of(output.node()).map(|node_io| node_io.return_value.clone())
 	}
 
 	pub fn document_node_types<'a>(&'a self, nodes: impl Iterator<Item = Path> + 'a) -> impl Iterator<Item = (Path, NodeTypes)> + 'a {
-		nodes.flat_map(|id| self.tree.source_map().get(&id).map(|(_, b)| (id, b.clone())))
+		self.tree.node_types(nodes)
 		// TODO: https://github.com/GraphiteEditor/Graphite/issues/1767
 		// TODO: Non exposed inputs are not added to the inputs_source_map, so they are not included in the resolved_document_node_types. The type is still available in the typing_context. This only affects the UI-only "Import" node.
 	}
@@ -155,15 +192,6 @@ impl DynamicExecutor {
 			passed.push(node);
 		}
 		passed.into_boxed_slice()
-	}
-}
-
-impl<I> Executor<I, Poll<TaggedValue>> for &DynamicExecutor
-where
-	I: 'static + WasmNotSend,
-{
-	fn execute(&self, input: I) -> Result<Poll<TaggedValue>, Box<dyn Error>> {
-		self.tree.eval_tagged_value(self.output, &input).map_err(|error| error.into())
 	}
 }
 
@@ -270,6 +298,8 @@ pub struct BorrowTree {
 	source_map: HashMap<Path, (NodeId, NodeTypes)>,
 	/// The context features each node's output depends on.
 	context_features: HashMap<NodeId, core_types::ContextFeatures>,
+	/// The async source of each node that holds one.
+	sources: Vec<(NodeId, SourceId)>,
 }
 
 impl BorrowTree {
@@ -281,9 +311,8 @@ impl BorrowTree {
 		Ok(nodes)
 	}
 
-	/// Pushes new nodes into the tree and return orphaned nodes
-	pub fn update(&mut self, proto_network: ProtoNetwork, typing_context: &TypingContext) -> Result<(Vec<Path>, HashSet<NodeId>), GraphErrors> {
-		let mut old_nodes: HashSet<_> = self.nodes.keys().copied().collect();
+	/// Pushes new nodes into the tree
+	pub fn update(&mut self, proto_network: ProtoNetwork, typing_context: &TypingContext) -> Result<Vec<Path>, GraphErrors> {
 		let mut new_nodes: Vec<_> = Vec::new();
 		// TODO: Problem: When a passthrough node is connected directly to an export the first input to the passthrough node is not added to the proto network, while the second input is. This means the primary input does not have a type.
 		for (id, node) in proto_network.nodes {
@@ -293,9 +322,8 @@ impl BorrowTree {
 			} else if self.update_source_map(id, typing_context, &node) {
 				new_nodes.push(node.original_location.path.clone().unwrap_or_default().into());
 			}
-			old_nodes.remove(&id);
 		}
-		Ok((new_nodes, old_nodes))
+		Ok(new_nodes)
 	}
 
 	fn node_deps(&self, nodes: &[NodeId]) -> Vec<SharedNodeContainer> {
@@ -436,6 +464,7 @@ impl BorrowTree {
 	/// - Returns `None` if the node is not found in the `nodes` HashMap.
 	pub fn free_node(&mut self, id: NodeId) -> Option<Path> {
 		self.context_features.remove(&id);
+		self.sources.retain(|(node, _)| *node != id);
 		let (_, path, _) = self.nodes.remove(&id)?;
 		if self.source_map.get(&path)?.0 == id {
 			self.source_map.remove(&path);
@@ -510,6 +539,9 @@ impl BorrowTree {
 
 		match &proto_node.construction_args {
 			ConstructionArgs::Value(value) => {
+				if let TaggedValue::SourceId(source) = &**value {
+					self.sources.push((id, *source));
+				}
 				let upcasted = UpcastNode::new(value.to_owned());
 				let node = ObservedNode::new(Box::new(upcasted) as TypeErasedBox<'_>);
 				self.store_node(node, id, path.into(), Box::default());
@@ -540,6 +572,39 @@ impl BorrowTree {
 	/// Returns the source map of the borrow tree
 	pub fn source_map(&self) -> &HashMap<Path, (NodeId, NodeTypes)> {
 		&self.source_map
+	}
+
+	pub fn node_types<'a>(&'a self, nodes: impl Iterator<Item = Path> + 'a) -> impl Iterator<Item = (Path, NodeTypes)> + 'a {
+		nodes.flat_map(|id| self.source_map().get(&id).map(|(_, b)| (id, b.clone())))
+	}
+}
+
+#[derive(Clone, Default)]
+struct TypeDeltaCollector {
+	changes: HashMap<Path, Option<NodeTypes>>,
+}
+
+impl TypeDeltaCollector {
+	fn add(&mut self, types: impl IntoIterator<Item = (Path, NodeTypes)>) {
+		self.changes.extend(types.into_iter().map(|(path, types)| (path, Some(types))));
+	}
+
+	fn remove(&mut self, path: Path) {
+		self.changes.insert(path, None);
+	}
+
+	fn take(&mut self) -> Option<ResolvedDocumentNodeTypesDelta> {
+		if self.changes.is_empty() {
+			return None;
+		}
+		let mut delta = ResolvedDocumentNodeTypesDelta::default();
+		for (path, types) in self.changes.drain() {
+			match types {
+				Some(types) => delta.add.push((path, types)),
+				None => delta.remove.push(path),
+			}
+		}
+		Some(delta)
 	}
 }
 

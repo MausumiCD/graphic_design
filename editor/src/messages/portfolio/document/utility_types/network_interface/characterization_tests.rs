@@ -1,8 +1,8 @@
 use super::{
-	ChainInsertionPoint, FlowType, GlideOffsets, ImportOrExport, InputConnector, NodeNetworkInterface, NodeNetworkTemplate, NodeTemplate, NodeTemplateImplementation, NodeTypePersistentMetadata,
-	OutputConnector, Previewing, RootNode, TransactionStatus,
+	ChainInsertionPoint, FlowType, GlideOffsets, ImportOrExport, InputConnector, LayerClickTargetTypes, NodeLocator, NodeNetworkInterface, NodeNetworkTemplate, NodePersistentMetadata, NodePosition,
+	NodeTemplate, NodeTemplateImplementation, NodeTypePersistentMetadata, OutputConnector, Previewing, RootNode, TransactionStatus,
 };
-use crate::consts::{GRID_SIZE, WIRE_DRAG_NODE_EXPAND_DELAY_MILLISECONDS};
+use crate::consts::{GRID_SIZE, LAYER_INDENT_OFFSET, STACK_VERTICAL_GAP, WIRE_DRAG_NODE_EXPAND_DELAY_MILLISECONDS};
 use crate::messages::input_mapper::utility_types::pointer::EditorPointerState;
 use crate::messages::portfolio::document::node_graph::document_node_definitions::resolve_proto_node_type;
 use crate::messages::portfolio::document::node_graph::utility_types::{ContextMenuData, Direction};
@@ -278,7 +278,7 @@ async fn a_dot_on_a_stack_wire_leaves_the_layer_beneath_it_where_it_was() {
 	let network_interface = &editor.active_document().network_interface;
 	assert_eq!(feeding(&editor, upper), Some(OutputConnector::node(dot, 0)), "the dot should feed the upper layer");
 	assert_eq!(feeding(&editor, dot), Some(OutputConnector::node(lower, 0)), "the lower layer should feed the dot");
-	assert!(network_interface.is_absolute(&lower, &[]), "a layer feeding a dot rather than a layer is no longer stacked");
+	assert!(!network_interface.is_stack(&lower, &[]), "a layer feeding a dot rather than a layer is no longer stacked");
 	assert_eq!(network_interface.position(&lower, &[]), lower_position, "the lower layer shouldn't move");
 	assert_invariants(&editor, "after putting a dot on a stack wire");
 }
@@ -313,6 +313,185 @@ async fn chain_membership_follows_wiring() {
 
 fn fill_definition() -> DefinitionIdentifier {
 	DefinitionIdentifier::ProtoNode(graphene_std::vector_nodes::fill::IDENTIFIER)
+}
+
+#[tokio::test]
+async fn a_relative_node_follows_its_readers_until_it_loses_the_last_one() {
+	let mut editor = EditorTestUtils::create();
+	editor.new_document().await;
+
+	let lower_reader = editor.create_node_by_name_at(fill_definition(), 20, 10).await;
+	let upper_reader = editor.create_node_by_name_at(fill_definition(), 30, 4).await;
+	let node = editor.create_node_by_name_at(rectangle_definition(), 0, 0).await;
+
+	let network_interface = &mut editor.active_document_mut().network_interface;
+	for reader in [lower_reader, upper_reader] {
+		network_interface.create_wire(&OutputConnector::primary_output(node), &InputConnector::primary_input(reader), &[]);
+	}
+	let relative = NodeTypePersistentMetadata::Node(NodePersistentMetadata::new(NodePosition::Relative(IVec2::new(-7, 3))));
+	network_interface.node_mut(NodeLocator::new(node, &[])).expect("the node exists").set_node_type(relative);
+
+	assert_eq!(network_interface.position(&node, &[]), Some(IVec2::new(13, 7)));
+
+	network_interface.disconnect_input(&InputConnector::primary_input(upper_reader), &[]);
+	assert!(network_interface.is_relative(&node, &[]), "A node still read by another node should stay relative");
+	assert_eq!(network_interface.position(&node, &[]), Some(IVec2::new(13, 13)));
+
+	network_interface.disconnect_input(&InputConnector::primary_input(lower_reader), &[]);
+	assert!(network_interface.is_absolute(&node, &[]), "A node losing its last reader should be pinned where it was drawn");
+	assert_eq!(network_interface.position(&node, &[]), Some(IVec2::new(13, 13)));
+
+	assert_invariants(&editor, "after a relative node loses its readers");
+}
+
+#[tokio::test]
+async fn a_connected_node_stays_where_it_is_drawn_and_follows_a_rewire() {
+	let mut editor = EditorTestUtils::create();
+	editor.new_document().await;
+
+	let reader = editor.create_node_by_name_at(fill_definition(), 20, 10).await;
+	let other_reader = editor.create_node_by_name_at(fill_definition(), 40, 30).await;
+	let node = editor.create_node_by_name_at(rectangle_definition(), 0, 0).await;
+
+	let network_interface = &mut editor.active_document_mut().network_interface;
+	network_interface.create_wire(&OutputConnector::primary_output(node), &InputConnector::primary_input(reader), &[]);
+	assert!(network_interface.is_relative(&node, &[]), "A node gaining its first reader should become relative to it");
+	assert_eq!(network_interface.position(&node, &[]), Some(IVec2::new(0, 0)));
+
+	network_interface.create_wire(&OutputConnector::primary_output(node), &InputConnector::primary_input(other_reader), &[]);
+	network_interface.disconnect_input(&InputConnector::primary_input(reader), &[]);
+	assert_eq!(network_interface.position(&node, &[]), Some(IVec2::new(20, 20)));
+
+	assert_invariants(&editor, "after connecting and rewiring a relative node");
+}
+
+#[tokio::test]
+async fn deleting_the_only_reader_of_a_relative_node_pins_it() {
+	let mut editor = EditorTestUtils::create();
+	editor.new_document().await;
+
+	let reader = editor.create_node_by_name_at(fill_definition(), 20, 10).await;
+	let node = editor.create_node_by_name_at(rectangle_definition(), 10, 10).await;
+
+	let network_interface = &mut editor.active_document_mut().network_interface;
+	network_interface.create_wire(&OutputConnector::primary_output(node), &InputConnector::primary_input(reader), &[]);
+	network_interface.delete_nodes(vec![reader], false, &[]);
+	assert!(network_interface.is_absolute(&node, &[]), "A node losing its last reader to a delete should be pinned");
+	assert_eq!(network_interface.position(&node, &[]), Some(IVec2::new(10, 10)));
+}
+
+#[tokio::test]
+async fn dragging_a_node_carries_its_upstream_unless_it_is_kept_in_place() {
+	let mut editor = EditorTestUtils::create();
+	editor.new_document().await;
+
+	let reader = editor.create_node_by_name_at(fill_definition(), 20, 10).await;
+	let node = editor.create_node_by_name_at(fill_definition(), 10, 10).await;
+	let source = editor.create_node_by_name_at(rectangle_definition(), 0, 10).await;
+
+	let network_interface = &mut editor.active_document_mut().network_interface;
+	network_interface.create_wire(&OutputConnector::primary_output(node), &InputConnector::primary_input(reader), &[]);
+	network_interface.create_wire(&OutputConnector::primary_output(source), &InputConnector::primary_input(node), &[]);
+	network_interface.selected_nodes_mut(&[]).expect("the root network has a selection").set_selected_nodes(vec![reader]);
+
+	network_interface.shift_selected_nodes(Direction::Down.offset(), false, &[]);
+	assert_eq!(network_interface.position(&node, &[]), Some(IVec2::new(10, 11)), "The node read by the dragged one should follow it");
+	assert_eq!(network_interface.position(&source, &[]), Some(IVec2::new(0, 11)), "Everything upstream should follow too");
+
+	network_interface.shift_selected_nodes(Direction::Down.offset(), true, &[]);
+	assert_eq!(network_interface.position(&reader, &[]), Some(IVec2::new(20, 12)));
+	assert_eq!(
+		network_interface.position(&node, &[]),
+		Some(IVec2::new(10, 11)),
+		"Keeping the upstream in place should leave the node where it was drawn"
+	);
+	assert_eq!(
+		network_interface.position(&source, &[]),
+		Some(IVec2::new(0, 11)),
+		"Keeping the upstream in place should leave its upstream too"
+	);
+
+	assert_invariants(&editor, "after dragging a node with and without its upstream");
+}
+
+#[tokio::test]
+async fn moving_a_chain_node_out_of_its_chain_carries_its_upstream() {
+	let mut editor = EditorTestUtils::create();
+	editor.new_document().await;
+	let (_, near, far, source, outside) = layer_with_chain(&mut editor).await;
+
+	let network_interface = &mut editor.active_document_mut().network_interface;
+	assert!(network_interface.is_chain(&near, &[]) && network_interface.is_chain(&far, &[]), "fixture is wrong");
+	let [far_before, source_before, outside_before] = [far, source, outside].map(|node_id| network_interface.position(&node_id, &[]).expect("every node has a position"));
+
+	network_interface.selected_nodes_mut(&[]).expect("the root network has a selection").set_selected_nodes(vec![near]);
+	network_interface.shift_selected_nodes(Direction::Down.offset(), false, &[]);
+
+	assert!(!network_interface.is_chain(&far, &[]), "The chain upstream of a node moved out of it should leave the chain too");
+	for (node_id, before) in [(far, far_before), (source, source_before), (outside, outside_before)] {
+		assert_eq!(
+			network_interface.position(&node_id, &[]),
+			Some(before + IVec2::Y),
+			"Node {node_id} upstream of the moved node should follow it"
+		);
+	}
+
+	assert_invariants(&editor, "after moving a chain node out of its chain");
+}
+
+#[tokio::test]
+async fn moving_a_chain_node_out_while_keeping_its_upstream_leaves_the_upstream_in_place() {
+	let mut editor = EditorTestUtils::create();
+	editor.new_document().await;
+	let (_, near, far, source, _) = layer_with_chain(&mut editor).await;
+
+	let network_interface = &mut editor.active_document_mut().network_interface;
+	let [far_before, source_before] = [far, source].map(|node_id| network_interface.position(&node_id, &[]).expect("every node has a position"));
+
+	network_interface.selected_nodes_mut(&[]).expect("the root network has a selection").set_selected_nodes(vec![near]);
+	network_interface.shift_selected_nodes(Direction::Down.offset(), true, &[]);
+	network_interface.shift_selected_nodes(Direction::Down.offset(), true, &[]);
+
+	assert_eq!(
+		network_interface.position(&far, &[]),
+		Some(far_before),
+		"The chain upstream of the moved node should stay where it was drawn"
+	);
+	assert_eq!(network_interface.position(&source, &[]), Some(source_before));
+
+	network_interface.shift_selected_nodes(Direction::Up.offset(), true, &[]);
+	network_interface.shift_selected_nodes(Direction::Up.offset(), true, &[]);
+	assert!(
+		network_interface.is_chain(&near, &[]) && network_interface.is_chain(&far, &[]),
+		"Moving the node back should restore the whole chain"
+	);
+
+	assert_invariants(&editor, "after moving a chain node out of its chain while keeping its upstream");
+}
+
+#[tokio::test]
+async fn the_end_of_a_chain_moves_off_it_one_cell_at_a_time() {
+	let mut editor = EditorTestUtils::create();
+	editor.new_document().await;
+	let (_, near, far, source, _) = layer_with_chain(&mut editor).await;
+
+	let network_interface = &mut editor.active_document_mut().network_interface;
+	assert!(network_interface.is_chain(&source, &[]), "fixture is wrong");
+	let source_before = network_interface.position(&source, &[]).expect("every node has a position");
+
+	network_interface.selected_nodes_mut(&[]).expect("the root network has a selection").set_selected_nodes(vec![source]);
+	network_interface.shift_selected_nodes(Direction::Left.offset(), false, &[]);
+
+	assert_eq!(
+		network_interface.position(&source, &[]),
+		Some(source_before - IVec2::X),
+		"The node should move one cell, not snap back into the chain"
+	);
+	assert!(!network_interface.is_chain(&source, &[]));
+	assert!(
+		network_interface.is_chain(&near, &[]) && network_interface.is_chain(&far, &[]),
+		"The rest of the chain should stay whole"
+	);
 }
 
 /// Builds a layer fed by the chain `near <- far <- source` (a generator fixed at the upstream end), with an outside node also wired into the near node's second input.
@@ -896,7 +1075,92 @@ async fn move_layer_to_stack_builds_the_layer_stack() {
 }
 
 #[tokio::test]
-async fn drag_offsets_do_not_outlive_programmatic_shifts() {
+async fn moving_a_closed_up_layer_up_closes_up_the_stack_above_it_and_then_moves_all_of_it() {
+	let mut editor = EditorTestUtils::create();
+	editor.new_document().await;
+
+	let artboard = NodeId::new();
+	editor.handle_message(new_artboard_message(artboard)).await;
+
+	let first = editor.create_node_by_name_at(merge_definition(), 0, 30).await;
+	let second = editor.create_node_by_name_at(merge_definition(), 0, 40).await;
+	let third = editor.create_node_by_name_at(merge_definition(), 0, 50).await;
+
+	let network_interface = &mut editor.active_document_mut().network_interface;
+	let artboard_layer = LayerNodeIdentifier::new(artboard, network_interface);
+	for (insert_index, layer) in [first, second, third].into_iter().enumerate() {
+		network_interface.set_to_node_or_layer(&layer, &[], true);
+		network_interface.move_layer_to_stack(LayerNodeIdentifier::new(layer, network_interface), artboard_layer, insert_index, &[]);
+	}
+
+	network_interface.shift_node(&first, IVec2::new(0, 2), &[]);
+	network_interface.shift_node(&second, IVec2::new(0, 2), &[]);
+	let positions = |network_interface: &NodeNetworkInterface| [first, second, third].map(|layer| network_interface.position(&layer, &[]).expect("every layer is drawn"));
+	let [first_start, second_start, third_start] = positions(network_interface);
+	assert_eq!(third_start.y - second_start.y, STACK_VERTICAL_GAP, "fixture is wrong");
+	assert_eq!(second_start.y - first_start.y, STACK_VERTICAL_GAP + 2, "fixture is wrong");
+
+	network_interface.selected_nodes_mut(&[]).expect("the root network has a selection").set_selected_nodes(vec![third]);
+	let moved_up = |rows: i32, position: IVec2| position - IVec2::new(0, rows);
+
+	for rows in 1..=2 {
+		network_interface.shift_selected_nodes(Direction::Up.offset(), false, &[]);
+		assert_eq!(positions(network_interface), [first_start, moved_up(rows, second_start), moved_up(rows, third_start)]);
+	}
+
+	network_interface.shift_selected_nodes(Direction::Up.offset(), false, &[]);
+	assert_eq!(positions(network_interface), [moved_up(1, first_start), moved_up(3, second_start), moved_up(3, third_start)]);
+
+	assert_invariants(&editor, "after closing up a stack by moving its bottom layer up");
+}
+
+#[tokio::test]
+async fn the_layers_a_drag_carries_up_return_as_it_comes_back_down() {
+	let mut editor = EditorTestUtils::create();
+	editor.new_document().await;
+
+	let artboard = NodeId::new();
+	editor.handle_message(new_artboard_message(artboard)).await;
+
+	let first = editor.create_node_by_name_at(merge_definition(), 0, 30).await;
+	let second = editor.create_node_by_name_at(merge_definition(), 0, 40).await;
+
+	let network_interface = &mut editor.active_document_mut().network_interface;
+	let artboard_layer = LayerNodeIdentifier::new(artboard, network_interface);
+	for (insert_index, layer) in [first, second].into_iter().enumerate() {
+		network_interface.set_to_node_or_layer(&layer, &[], true);
+		network_interface.move_layer_to_stack(LayerNodeIdentifier::new(layer, network_interface), artboard_layer, insert_index, &[]);
+	}
+	network_interface.shift_node(&first, IVec2::new(0, 2), &[]);
+
+	let positions = |network_interface: &NodeNetworkInterface| [first, second].map(|layer| network_interface.position(&layer, &[]).expect("every layer is drawn"));
+	let [first_start, second_start] = positions(network_interface);
+	assert_eq!(second_start.y - first_start.y, STACK_VERTICAL_GAP, "fixture is wrong");
+
+	network_interface.selected_nodes_mut(&[]).expect("the root network has a selection").set_selected_nodes(vec![second]);
+	let moved = |rows: i32, position: IVec2| position + IVec2::new(0, rows);
+
+	network_interface.drag_selected_nodes(IVec2::new(0, -2), false, &[]);
+	assert_eq!(positions(network_interface), [moved(-2, first_start), moved(-2, second_start)], "The layer above should be carried up");
+
+	network_interface.drag_selected_nodes(IVec2::new(0, -1), false, &[]);
+	assert_eq!(positions(network_interface), [moved(-1, first_start), moved(-1, second_start)], "The layer above should come back down");
+
+	network_interface.drag_selected_nodes(IVec2::new(0, 1), false, &[]);
+	assert_eq!(positions(network_interface), [first_start, moved(1, second_start)], "The layer above should be back where it started");
+
+	network_interface.finish_drag(&[]);
+	assert_eq!(
+		positions(network_interface),
+		[first_start, moved(1, second_start)],
+		"Finishing the drag should store where it was drawn"
+	);
+
+	assert_invariants(&editor, "after dragging a layer up into the one above and back down");
+}
+
+#[tokio::test]
+async fn a_stack_closes_up_over_a_deleted_layer_and_a_nudge_moves_the_rest_one_row() {
 	let mut editor = EditorTestUtils::create();
 	editor.new_document().await;
 
@@ -917,14 +1181,10 @@ async fn drag_offsets_do_not_outlive_programmatic_shifts() {
 	network_interface.move_layer_to_stack(LayerNodeIdentifier::new(second, network_interface), artboard_layer, 1, &[]);
 	network_interface.move_layer_to_stack(LayerNodeIdentifier::new(third, network_interface), artboard_layer, 2, &[]);
 
-	// Making room while inserting into the stack pushes neighbors with drag-offset bookkeeping that must not outlive the operation
-	for node_id in [first, second, third] {
-		assert_eq!(network_interface.drag_offset(&node_id, &[]), 0, "Inserting into a stack should not leave a drag offset on {node_id}");
-	}
+	let second_position = network_interface.position(&second, &[]);
 
-	// Deleting the middle layer collapses the stack upward, which must also leave no offsets behind
 	network_interface.delete_nodes(vec![second], false, &[]);
-	assert_eq!(network_interface.drag_offset(&third, &[]), 0, "Collapsing the deleted layer's space should not leave a drag offset");
+	assert_eq!(network_interface.position(&third, &[]), second_position, "The layer below a deleted one should take its place");
 
 	// A later nudge must move the survivor by exactly one unit, without replaying any restore toward its pre-collapse position
 	editor.handle_message(NodeGraphMessage::SelectedNodesSet { nodes: vec![third] }).await;
@@ -933,7 +1193,6 @@ async fn drag_offsets_do_not_outlive_programmatic_shifts() {
 	editor
 		.handle_message(NodeGraphMessage::ShiftSelectedNodes {
 			direction: Direction::Down,
-			rubber_band: false,
 			glide: false,
 		})
 		.await;
@@ -941,7 +1200,7 @@ async fn drag_offsets_do_not_outlive_programmatic_shifts() {
 	let after = network_interface.position(&third, &[]).expect("Surviving layer should have a position");
 	assert_eq!(after.y - before.y, 1, "A single nudge should move the layer exactly one unit");
 
-	assert_invariants(&editor, "after stack pushes, a delete collapse, and a nudge");
+	assert_invariants(&editor, "after a delete collapse and a nudge");
 }
 
 #[tokio::test]
@@ -1288,13 +1547,6 @@ async fn the_empty_import_connectors_add_the_next_import_or_fill_the_empty_prima
 	let network_interface = &editor.active_document().network_interface;
 	assert!(!network_interface.hidden_primary_import(&path), "the empty primary should be filled");
 	assert_eq!(network_interface.number_of_imports(&path), import_count + 1, "filling the empty primary shouldn't add another import");
-
-	let drawn_wire = network_interface
-		.network_metadata(&path)
-		.and_then(|network_metadata| network_metadata.transient_metadata.wires.borrow().get(&wired_input).cloned())
-		.and_then(|wire| wire.wire_path_update);
-	let current_wire = network_interface.wire_path_from_input(&wired_input, GraphWireStyle::default(), false, &GlideOffsets::default(), &path);
-	assert_eq!(drawn_wire, current_wire, "the input's wire should be redrawn from its new import");
 
 	assert_invariants(&editor, "after adding imports from the empty connectors");
 }
@@ -1869,6 +2121,103 @@ async fn clicking_a_connected_input_leaves_it_connected_when_a_later_wire_is_dra
 		Some(OutputConnector::node(rectangle, 0)),
 		"Fill's content should still be wired from the first Rectangle"
 	);
+}
+
+/// Enters a Merge node without making its shared contents editable, returning its path and an input wired from a node inside it.
+async fn enter_read_only_merge(editor: &mut EditorTestUtils) -> (Vec<NodeId>, InputConnector, OutputConnector) {
+	let merge = editor.create_node_by_name_at(merge_definition(), 0, 0).await;
+	let path = vec![merge];
+	editor.handle_message(DocumentMessage::EnterNestedNetwork { node_id: merge }).await;
+
+	let network_interface = &editor.active_document().network_interface;
+	assert!(network_interface.is_read_only(&path), "Merge's contents should be read-only until made editable");
+
+	let network = network_interface.nested_network(&path).expect("Merge should have contents");
+	let wired_input = network
+		.nodes
+		.iter()
+		.flat_map(|(node_id, node)| (0..node.inputs.len()).map(|input_index| InputConnector::node_at_index(*node_id, input_index)))
+		.find_map(|input_connector| {
+			let upstream = network_interface.upstream_output_connector(&input_connector, &path)?;
+			matches!(upstream, OutputConnector::Node { .. }).then_some((input_connector, upstream))
+		})
+		.expect("Merge's contents should have a wire between two of its nodes");
+
+	(path, wired_input.0, wired_input.1)
+}
+
+#[tokio::test]
+async fn dragging_a_wire_out_of_an_input_in_a_read_only_network_leaves_it_connected() {
+	let mut editor = EditorTestUtils::create();
+	editor.new_document().await;
+	let (path, wired_input, upstream) = enter_read_only_merge(&mut editor).await;
+
+	let network_interface = &editor.active_document().network_interface;
+	let input_position = network_interface.input_position(&wired_input, &path).expect("the wired input should have a position");
+	let node_graph_to_viewport = network_interface.network_metadata(&path).unwrap().persistent_metadata.navigation_metadata.node_graph_to_viewport;
+	let (from, to) = (
+		node_graph_to_viewport.transform_point2(input_position),
+		node_graph_to_viewport.transform_point2(input_position + DVec2::new(0., 480.)),
+	);
+
+	editor.move_mouse(from.x, from.y, ModifierKeys::empty(), MouseKeys::empty()).await;
+	editor
+		.handle_message(NodeGraphMessage::PointerDown {
+			shift_click: false,
+			control_click: false,
+			alt_click: false,
+			right_click: false,
+		})
+		.await;
+	editor.move_mouse(to.x, to.y, ModifierKeys::empty(), MouseKeys::LEFT).await;
+	editor.handle_message(NodeGraphMessage::PointerMove { shift: Key::Shift }).await;
+	assert!(
+		editor.active_document().node_graph_handler.wire_in_progress_from_connector.is_none(),
+		"no wire should be picked up in a read-only network"
+	);
+	editor.handle_message(NodeGraphMessage::PointerUp).await;
+
+	let network_interface = &editor.active_document().network_interface;
+	assert_eq!(network_interface.upstream_output_connector(&wired_input, &path), Some(upstream), "the wire should stay connected");
+	assert!(network_interface.is_read_only(&path), "the drag shouldn't make the network editable");
+}
+
+#[tokio::test]
+async fn alt_dragging_a_node_in_a_read_only_network_keeps_the_node_selected_without_duplicating_it() {
+	let mut editor = EditorTestUtils::create();
+	editor.new_document().await;
+	let (path, wired_input, _) = enter_read_only_merge(&mut editor).await;
+	let node_id = wired_input.node_id().expect("the wired input should belong to a node");
+
+	let network_interface = &editor.active_document().network_interface;
+	let node_count = network_interface.nested_network(&path).unwrap().nodes.len();
+	let node_position = network_interface.position(&node_id, &path).expect("the node should have a position");
+	let node_bounds = network_interface.node_bounding_box(&node_id, &path).expect("the node should have bounds");
+	let node_graph_to_viewport = network_interface.network_metadata(&path).unwrap().persistent_metadata.navigation_metadata.node_graph_to_viewport;
+	let node_center = (node_bounds[0] + node_bounds[1]) / 2.;
+	let (from, to) = (
+		node_graph_to_viewport.transform_point2(node_center),
+		node_graph_to_viewport.transform_point2(node_center + DVec2::new(240., 240.)),
+	);
+
+	editor.move_mouse(from.x, from.y, ModifierKeys::ALT, MouseKeys::empty()).await;
+	editor
+		.handle_message(NodeGraphMessage::PointerDown {
+			shift_click: false,
+			control_click: false,
+			alt_click: true,
+			right_click: false,
+		})
+		.await;
+	editor.move_mouse(to.x, to.y, ModifierKeys::ALT, MouseKeys::LEFT).await;
+	editor.handle_message(NodeGraphMessage::PointerMove { shift: Key::Shift }).await;
+	editor.handle_message(NodeGraphMessage::PointerUp).await;
+
+	let network_interface = &editor.active_document().network_interface;
+	assert_eq!(network_interface.nested_network(&path).unwrap().nodes.len(), node_count, "nothing should be duplicated");
+	assert_eq!(network_interface.position(&node_id, &path), Some(node_position), "the node should stay put");
+	let selected_nodes = network_interface.selected_nodes_in_nested_network(&path).expect("the network should have a selection");
+	assert_eq!(selected_nodes.selected_nodes().copied().collect::<Vec<_>>(), vec![node_id], "the pressed node should stay selected");
 }
 
 /// An ordinary node with the given number of inputs, since a default template is a Passthrough, which draws as a redirect dot.
@@ -2769,7 +3118,7 @@ async fn imports_and_exports_keep_just_a_grid_cell_from_a_dot() {
 	let mut editor = EditorTestUtils::create();
 	editor.new_document().await;
 
-	let subgraph = editor.create_node_by_name_at(DefinitionIdentifier::Network("Custom Node".to_string()), 0, 0).await;
+	let subgraph = editor.create_empty_subgraph_at(0, 0).await;
 	let path = [subgraph];
 	editor.enter_editable_network(subgraph).await;
 
@@ -2915,6 +3264,244 @@ async fn a_new_layer_goes_beneath_a_dot_on_the_wire_into_the_export() {
 	assert_invariants(&editor, "after adding a layer beneath a dot on the export's wire");
 }
 
+/// A point in node graph space on a root layer's visibility button, which sits at its right end.
+fn visibility_button_point(editor: &EditorTestUtils, layer: NodeId) -> DVec2 {
+	let network_interface = &editor.active_document().network_interface;
+	let node_graph_to_viewport = network_interface.network_metadata(&[]).unwrap().persistent_metadata.navigation_metadata.node_graph_to_viewport;
+	let [min, max] = network_interface.node_bounding_box(&layer, &[]).expect("the layer should have bounds");
+
+	(0..=(max.x - min.x + 48.) as i32)
+		.flat_map(|x| (0..=(max.y - min.y) as i32).map(move |y| min + DVec2::new(x as f64 - 24., y as f64)))
+		.find(|&point| network_interface.layer_click_target_from_click(node_graph_to_viewport.transform_point2(point), LayerClickTargetTypes::Visibility, &[]) == Some(layer))
+		.expect("the layer should have a visibility button")
+}
+
+/// Moves the pointer to a point in node graph space, as a hover or, with the left button held, a drag.
+async fn move_in_graph(editor: &mut EditorTestUtils, point: DVec2, mouse_keys: MouseKeys) {
+	let node_graph_to_viewport = editor
+		.active_document()
+		.network_interface
+		.network_metadata(&[])
+		.unwrap()
+		.persistent_metadata
+		.navigation_metadata
+		.node_graph_to_viewport;
+	let point = node_graph_to_viewport.transform_point2(point);
+
+	editor.move_mouse(point.x, point.y, ModifierKeys::empty(), mouse_keys).await;
+	if mouse_keys == MouseKeys::LEFT {
+		editor.handle_message(NodeGraphMessage::PointerMove { shift: Key::Shift }).await;
+	}
+}
+
+async fn press_in_graph(editor: &mut EditorTestUtils, point: DVec2) {
+	move_in_graph(editor, point, MouseKeys::empty()).await;
+	editor
+		.handle_message(NodeGraphMessage::PointerDown {
+			shift_click: false,
+			control_click: false,
+			alt_click: false,
+			right_click: false,
+		})
+		.await;
+}
+
+#[tokio::test]
+async fn a_layer_visibility_button_toggles_when_released_over_it_or_dragged_off_it() {
+	let mut editor = EditorTestUtils::create();
+	editor.new_document().await;
+	editor.draw_rect(0., 0., 100., 100.).await;
+	let layer = editor.get_selected_layer().await.expect("the drawn rectangle should be selected").to_node();
+	let eye = visibility_button_point(&editor, layer);
+	let is_visible = |editor: &EditorTestUtils| editor.active_document().network_interface.is_visible(&layer, &[]);
+
+	press_in_graph(&mut editor, eye).await;
+	assert!(is_visible(&editor), "pressing the button shouldn't toggle it yet");
+	editor.handle_message(NodeGraphMessage::PointerUp).await;
+	assert!(!is_visible(&editor), "releasing over the button should hide the layer");
+
+	press_in_graph(&mut editor, eye).await;
+	move_in_graph(&mut editor, eye + DVec2::new(0., 240.), MouseKeys::LEFT).await;
+	assert!(is_visible(&editor), "dragging off the button should toggle it without waiting for the release");
+	editor.handle_message(NodeGraphMessage::PointerUp).await;
+	assert!(is_visible(&editor), "releasing after dragging off the button shouldn't toggle it again");
+}
+
+#[tokio::test]
+async fn dragging_from_a_layer_visibility_button_paints_the_ones_it_crosses_that_started_the_same() {
+	let mut editor = EditorTestUtils::create();
+	editor.new_document().await;
+
+	let mut layers = Vec::new();
+	for offset in [0., 200., 400.] {
+		editor.draw_rect(offset, 0., offset + 100., 100.).await;
+		layers.push(editor.get_selected_layer().await.expect("the drawn rectangle should be selected").to_node());
+	}
+	let (pressed, crossed, already_hidden) = (layers[0], layers[1], layers[2]);
+	editor
+		.handle_message(NodeGraphMessage::ToggleVisibility {
+			node_id: already_hidden,
+			network_path: Vec::new(),
+		})
+		.await;
+
+	let [pressed_eye, crossed_eye, already_hidden_eye] = [pressed, crossed, already_hidden].map(|layer| visibility_button_point(&editor, layer));
+	press_in_graph(&mut editor, pressed_eye).await;
+	move_in_graph(&mut editor, crossed_eye, MouseKeys::LEFT).await;
+	move_in_graph(&mut editor, already_hidden_eye, MouseKeys::LEFT).await;
+	move_in_graph(&mut editor, pressed_eye, MouseKeys::LEFT).await;
+	editor.handle_message(NodeGraphMessage::PointerUp).await;
+
+	let network_interface = &editor.active_document().network_interface;
+	assert!(
+		!network_interface.is_visible(&pressed, &[]),
+		"the pressed layer should be hidden once, despite the drag returning to it"
+	);
+	assert!(!network_interface.is_visible(&crossed, &[]), "a visible layer the drag crosses should be hidden to match");
+	assert!(!network_interface.is_visible(&already_hidden, &[]), "a hidden layer the drag crosses should stay hidden");
+
+	editor.handle_message(DocumentMessage::Undo).await;
+	let network_interface = &editor.active_document().network_interface;
+	assert!(
+		network_interface.is_visible(&pressed, &[]) && network_interface.is_visible(&crossed, &[]),
+		"one undo should show every layer the drag hid"
+	);
+	assert!(!network_interface.is_visible(&already_hidden, &[]), "the undo shouldn't reach the earlier, separate hiding");
+}
+
+#[tokio::test]
+async fn visibility_and_lock_toggles_made_in_an_open_transaction_undo_together() {
+	let mut editor = EditorTestUtils::create();
+	editor.new_document().await;
+
+	let mut layers = Vec::new();
+	for offset in [0., 200.] {
+		editor.draw_rect(offset, 0., offset + 100., 100.).await;
+		layers.push(editor.get_selected_layer().await.expect("the drawn rectangle should be selected").to_node());
+	}
+
+	// As the Layers panel does while dragging across its eye and lock buttons
+	editor.handle_message(DocumentMessage::StartTransaction).await;
+	for &node_id in &layers {
+		editor.handle_message(NodeGraphMessage::ToggleVisibility { node_id, network_path: Vec::new() }).await;
+		editor.handle_message(NodeGraphMessage::ToggleLocked { node_id, network_path: Vec::new() }).await;
+	}
+	editor.handle_message(DocumentMessage::EndTransaction).await;
+
+	let network_interface = &editor.active_document().network_interface;
+	assert!(layers.iter().all(|layer| !network_interface.is_visible(layer, &[]) && network_interface.is_locked(layer, &[])));
+
+	editor.handle_message(DocumentMessage::Undo).await;
+	let network_interface = &editor.active_document().network_interface;
+	assert!(
+		layers.iter().all(|layer| network_interface.is_visible(layer, &[]) && !network_interface.is_locked(layer, &[])),
+		"one undo should revert every toggle made in the transaction"
+	);
+}
+
+#[tokio::test]
+async fn middle_clicking_a_node_in_the_graph_toggles_its_visibility_but_middle_dragging_only_pans() {
+	let mut editor = EditorTestUtils::create();
+	editor.new_document().await;
+	editor.draw_rect(0., 0., 100., 100.).await;
+	let layer = editor.get_selected_layer().await.expect("the drawn rectangle should be selected").to_node();
+	editor.handle_message(DocumentMessage::GraphViewOverlay { open: true }).await;
+
+	let is_visible = |editor: &EditorTestUtils| editor.active_document().network_interface.is_visible(&layer, &[]);
+	let graph_pan = |editor: &EditorTestUtils| {
+		editor
+			.active_document()
+			.network_interface
+			.network_metadata(&[])
+			.unwrap()
+			.persistent_metadata
+			.navigation_metadata
+			.node_graph_ptz
+			.pan
+	};
+	let layer_in_viewport = |editor: &EditorTestUtils| {
+		let network_interface = &editor.active_document().network_interface;
+		let [min, max] = network_interface.node_bounding_box(&layer, &[]).expect("the layer should have bounds");
+		let node_graph_to_viewport = network_interface.network_metadata(&[]).unwrap().persistent_metadata.navigation_metadata.node_graph_to_viewport;
+
+		(0..=(max.x - min.x) as i32)
+			.map(|x| node_graph_to_viewport.transform_point2(DVec2::new(min.x + x as f64, (min.y + max.y) / 2.)))
+			.find(|&point| network_interface.node_from_click(point, &[]) == Some(layer))
+			.expect("the layer should be pressable")
+	};
+	let pointer_state = |position: DVec2, mouse_keys: MouseKeys| EditorPointerState {
+		editor_position: position,
+		mouse_keys,
+		..Default::default()
+	};
+
+	// Pressed and released with a wobble too small to count as a drag
+	let start = layer_in_viewport(&editor);
+	editor.mousedown(pointer_state(start, MouseKeys::MIDDLE), ModifierKeys::empty()).await;
+	assert!(is_visible(&editor), "pressing the middle button shouldn't toggle the layer yet");
+	editor.mouseup(pointer_state(start + DVec2::new(2., 0.), MouseKeys::empty()), ModifierKeys::empty()).await;
+	assert!(!is_visible(&editor), "a middle click on the layer should hide it");
+
+	// Dragged away and back before the release
+	let start = layer_in_viewport(&editor);
+	let pan_before = graph_pan(&editor);
+	editor.mousedown(pointer_state(start, MouseKeys::MIDDLE), ModifierKeys::empty()).await;
+	editor.move_mouse(start.x + 40., start.y, ModifierKeys::empty(), MouseKeys::MIDDLE).await;
+	assert_ne!(graph_pan(&editor), pan_before, "a middle drag should pan the graph");
+	editor.move_mouse(start.x, start.y, ModifierKeys::empty(), MouseKeys::MIDDLE).await;
+	editor.mouseup(pointer_state(start, MouseKeys::empty()), ModifierKeys::empty()).await;
+	assert!(!is_visible(&editor), "a middle drag shouldn't toggle the layer, even if released where it was pressed");
+
+	editor.handle_message(DocumentMessage::Undo).await;
+	assert!(is_visible(&editor), "one undo should revert the middle click");
+}
+
+#[tokio::test]
+async fn shift_clicking_a_selected_node_in_the_graph_ends_its_press() {
+	let mut editor = EditorTestUtils::create();
+	editor.new_document().await;
+
+	let clicked = editor.create_node_by_name_at(rectangle_definition(), 0, 0).await;
+	let other = editor.create_node_by_name_at(rectangle_definition(), 0, 10).await;
+	editor.handle_message(NodeGraphMessage::SelectedNodesSet { nodes: vec![clicked, other] }).await;
+
+	let network_interface = &editor.active_document().network_interface;
+	let [min, max] = network_interface.node_bounding_box(&clicked, &[]).expect("the node should have bounds");
+	let other_position = network_interface.position(&other, &[]);
+	let center = (min + max) / 2.;
+
+	move_in_graph(&mut editor, center, MouseKeys::empty()).await;
+	editor
+		.handle_message(NodeGraphMessage::PointerDown {
+			shift_click: true,
+			control_click: false,
+			alt_click: false,
+			right_click: false,
+		})
+		.await;
+	editor.handle_message(NodeGraphMessage::PointerUp).await;
+	move_in_graph(&mut editor, center + DVec2::new(240., 240.), MouseKeys::empty()).await;
+	editor.handle_message(NodeGraphMessage::PointerMove { shift: Key::Shift }).await;
+
+	let document = editor.active_document();
+	let selected_nodes = document.network_interface.selected_nodes_in_nested_network(&[]).expect("the network should have a selection");
+	assert_eq!(
+		selected_nodes.selected_nodes().copied().collect::<Vec<_>>(),
+		vec![other],
+		"the Shift-click should deselect the clicked node"
+	);
+	assert_eq!(
+		document.network_interface.transaction_status(),
+		TransactionStatus::Finished,
+		"the press shouldn't leave a transaction open"
+	);
+	assert_eq!(
+		document.network_interface.position(&other, &[]),
+		other_position,
+		"hovering after the release shouldn't drag the selection"
+	);
+}
+
 #[tokio::test]
 async fn chain_nodes_pasted_loose_keep_the_wire_and_dot_between_them() {
 	for select_the_dot in [false, true] {
@@ -2975,7 +3562,7 @@ async fn a_press_right_after_dragging_a_wire_out_of_an_output_drags_another_wire
 
 /// Opens a new subgraph with one node inside, which is all that lies between its import and its export.
 async fn subgraph_holding_one_node(editor: &mut EditorTestUtils) -> (NodeId, NodeId) {
-	let subgraph = editor.create_node_by_name_at(DefinitionIdentifier::Network("Custom Node".to_string()), 0, 0).await;
+	let subgraph = editor.create_empty_subgraph_at(0, 0).await;
 	editor.enter_editable_network(subgraph).await;
 	editor.handle_message(NodeGraphMessage::AddImport).await;
 	editor.handle_message(NodeGraphMessage::AddPrimaryExport).await;
@@ -3511,17 +4098,29 @@ async fn a_session_preview_of_a_removed_node_is_dropped() {
 }
 
 #[tokio::test]
+async fn a_new_subgraph_is_its_own_definition() {
+	let mut editor = EditorTestUtils::create();
+	editor.new_document().await;
+
+	let subgraph = editor.create_empty_subgraph_at(0, 0).await;
+	let network_interface = &editor.active_document().network_interface;
+	assert!(matches!(network_interface.implementation(&subgraph, &[]), Some(DocumentNodeImplementation::Definition(_))));
+	assert_eq!(network_interface.reference(&subgraph, &[]), None, "it shouldn't name a catalog definition");
+	assert_eq!(network_interface.display_name(&subgraph, &[]), "Subgraph");
+}
+
+#[tokio::test]
 async fn cannot_preview_node_without_outputs() {
 	let mut editor = EditorTestUtils::create();
 	editor.new_document().await;
 
-	let custom_node = editor.create_node_by_name_at(DefinitionIdentifier::Network("Custom Node".to_string()), 0, 0).await;
+	let subgraph = editor.create_empty_subgraph_at(0, 0).await;
 	let network_interface = &mut editor.active_document_mut().network_interface;
 
-	assert_eq!(network_interface.number_of_outputs(&custom_node, &[]), 0);
+	assert_eq!(network_interface.number_of_outputs(&subgraph, &[]), 0);
 
 	// Attempting to toggle preview on a node without outputs should not enable previewing
-	network_interface.toggle_preview(custom_node, &[]);
+	network_interface.toggle_preview(subgraph, &[]);
 	assert_eq!(network_interface.previewing(&[]), Previewing::No);
 }
 
@@ -3684,4 +4283,74 @@ async fn grouping_a_group_moves_the_layer_below_it_past_all_of_its_contents() {
 
 	assert_eq!(overlapping_layers(&editor), Vec::new());
 	assert_invariants(&editor, "after grouping a group");
+}
+
+fn indent_below_parent(editor: &EditorTestUtils, layer: LayerNodeIdentifier) -> Option<i32> {
+	let interface = &editor.active_document().network_interface;
+	let parent = layer.parent(interface.document_metadata())?;
+	Some(interface.position(&parent.to_node(), &[])?.x - interface.position(&layer.to_node(), &[])?.x)
+}
+
+#[tokio::test]
+async fn reordering_the_layers_of_a_group_keeps_them_indented_below_it() {
+	let mut editor = EditorTestUtils::create();
+	editor.new_document().await;
+	editor.handle_message(new_artboard_message(NodeId::new())).await;
+	for x in [0., 50., 100.] {
+		editor.draw_rect(x, 0., x + 40., 40.).await;
+	}
+
+	let artboard = LayerNodeIdentifier::ROOT_PARENT
+		.children(editor.active_document().metadata())
+		.next()
+		.expect("the artboard should be a layer");
+	let top_two = artboard.children(editor.active_document().metadata()).take(2).map(LayerNodeIdentifier::to_node).collect();
+	editor.handle_message(NodeGraphMessage::SelectedNodesSet { nodes: top_two }).await;
+	group_selected_layers(&mut editor).await;
+
+	let group = artboard
+		.children(editor.active_document().metadata())
+		.next()
+		.expect("the group should be the top layer of the artboard");
+	for insert_index in [0, 2] {
+		let moved = group.children(editor.active_document().metadata()).nth(1 - insert_index / 2).expect("the group should hold two layers");
+		editor.handle_message(NodeGraphMessage::SelectedNodesSet { nodes: vec![moved.to_node()] }).await;
+		editor.handle_message(DocumentMessage::MoveSelectedLayersTo { parent: group, insert_index }).await;
+
+		for layer in group.children(editor.active_document().metadata()).chain([group]) {
+			assert_eq!(indent_below_parent(&editor, layer), Some(LAYER_INDENT_OFFSET), "moving a layer to index {insert_index} of the group");
+		}
+	}
+	assert_eq!(overlapping_layers(&editor), Vec::new());
+}
+
+#[tokio::test]
+async fn releasing_a_drag_of_a_layer_in_a_stack_leaves_every_layer_where_the_drag_drew_it() {
+	let mut editor = EditorTestUtils::create();
+	editor.new_document().await;
+	editor.handle_message(new_artboard_message(NodeId::new())).await;
+	for x in [0., 50., 100., 150.] {
+		editor.draw_rect(x, 0., x + 40., 40.).await;
+	}
+	let artboard = LayerNodeIdentifier::ROOT_PARENT
+		.children(editor.active_document().metadata())
+		.next()
+		.expect("the artboard should be a layer");
+	let third = artboard.children(editor.active_document().metadata()).nth(2).expect("the artboard should hold four layers");
+	editor.handle_message(NodeGraphMessage::SelectedNodesSet { nodes: vec![third.to_node()] }).await;
+
+	let interface = &mut editor.active_document_mut().network_interface;
+	let layers: Vec<NodeId> = interface.document_network().nodes.keys().copied().filter(|node_id| interface.is_layer(node_id, &[])).collect();
+	for keep_upstream in [false, true] {
+		for offset in [IVec2::new(0, 3), IVec2::new(0, -2), IVec2::new(5, 0)] {
+			let before = interface.positions(layers.iter().copied(), &[]);
+			interface.drag_selected_nodes(offset, keep_upstream, &[]);
+			let dragging = interface.positions(layers.iter().copied(), &[]);
+			interface.finish_drag(&[]);
+
+			assert_ne!(dragging, before, "dragging by {offset} keeping upstream: {keep_upstream} should move the layers");
+
+			assert_eq!(interface.positions(layers.iter().copied(), &[]), dragging, "dragging by {offset} keeping upstream: {keep_upstream}");
+		}
+	}
 }

@@ -36,7 +36,7 @@ fn render_background(
 		RenderOutputType::Texture(foreground_texture) => {
 			let doc_to_screen = render_params.footprint.transform.as_affine2();
 			let blended = pipeline
-				.eval(Context::default())?
+				.eval(&Context::default())?
 				.into_element()
 				.run::<CompositeBackground>(&CompositeBackgroundArgs {
 					foreground: foreground_texture.as_ref(),
@@ -51,7 +51,6 @@ fn render_background(
 		RenderOutputType::Svg {
 			svg: foreground_svg,
 			image_data: foreground_images,
-			effect_maps,
 		} => {
 			let mut render = SvgRender::new();
 
@@ -115,7 +114,7 @@ fn render_background(
 			let svg = format!("{}{}", background.svg, foreground_svg);
 			let image_data = foreground_images;
 
-			RenderOutputType::Svg { svg, image_data, effect_maps }
+			RenderOutputType::Svg { svg, image_data }
 		}
 		_ => unreachable!("Render background node received unsupported render output type"),
 	};

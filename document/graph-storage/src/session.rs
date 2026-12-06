@@ -446,23 +446,91 @@ impl Session {
 		}
 		let position = newest_first.iter().position(|delta| delta.id == undone).ok_or(CrdtError::NotFoundInHistory(undone))?;
 
-		// Minted on a scratch fold first, so a failing copy changes nothing.
+		// Minted on a scratch fold first, so a failing copy changes nothing. Each copied interaction ends with the
+		// repairs it needs on the changed line.
 		let mut scratch = self.fold_scratch_at(Some(base))?;
 		let mut copies = Vec::with_capacity(position);
+		// Per copy, the delta it carries attributes from, and the repair now closing that delta's interaction
+		let mut sources: Vec<(Option<&Delta>, Option<Rev>)> = Vec::with_capacity(position);
 		let mut parent = Some(base);
+		let mut replayed = Vec::new();
+		let known = self.known_inputs();
+
+		// What the later steps build on stays, ahead of them
+		let dropped: Vec<&Delta> = newest_first[position..].iter().rev().collect();
+		let later_authors: HashSet<PeerId> = newest_first[..position].iter().map(|delta| delta.author).collect();
+		let (kept, kept_nodes) = match position {
+			0 => Default::default(),
+			_ => crate::repair::still_needed(&self.document.retired_snapshot, &dropped.iter().map(|delta| delta.kind.clone()).collect::<Vec<_>>(), &later_authors),
+		};
+		for original in kept.into_iter().map(|index| dropped[index]) {
+			let reverse = crate::prior::capture(&scratch.working_registry, &original.kind);
+			scratch.apply_op_with(RegistryTarget::Working, original.kind.clone(), original.timestamp, ApplyMode::Idempotent)?;
+			let copy = Delta::new(parent, original.timestamp.peer, original.timestamp, original.kind.clone(), reverse);
+			parent = Some(copy.id);
+			copies.push(copy);
+			sources.push((None, None));
+		}
+		let mut before = scratch.working_registry.clone();
+
+		// What the removed step added must not come back through a later step writing to it
+		let gone: HashSet<NodeId> = dropped
+			.iter()
+			.filter_map(|delta| match &delta.kind {
+				RegistryDelta::AddNode { id, .. } => Some(*id),
+				_ => None,
+			})
+			.filter(|id| !kept_nodes.contains(id))
+			.collect();
 		for original in newest_first[..position].iter().rev() {
 			let reverse = crate::prior::capture(&scratch.working_registry, &original.kind);
 			scratch.apply_op_with(RegistryTarget::Working, original.kind.clone(), original.timestamp, ApplyMode::Idempotent)?;
 			let copy = Delta::new(parent, original.timestamp.peer, original.timestamp, original.kind.clone(), reverse);
 			parent = Some(copy.id);
 			copies.push(copy);
+			sources.push((Some(original), None));
+			replayed.push(original.kind.clone());
+			if !original.is_interaction_end() {
+				continue;
+			}
+			let closing_index = sources.len() - 1;
+			for op in crate::repair::repair_ops(
+				&before,
+				&scratch.working_registry,
+				&self.fold_scratch_at(Some(original.id))?.working_registry,
+				&std::mem::take(&mut replayed),
+				&gone,
+				&known,
+			) {
+				let reverse = crate::prior::capture(&scratch.working_registry, &op);
+				let timestamp = self.document.clock.tick();
+				scratch.apply_op_with(RegistryTarget::Working, op.clone(), timestamp, ApplyMode::Strict)?;
+				let repair = Delta::new(parent, original.author, timestamp, op, reverse);
+				parent = Some(repair.id);
+				sources[closing_index].1 = Some(repair.id);
+				copies.push(repair);
+				sources.push((None, None));
+			}
+			before = scratch.working_registry.clone();
 		}
 
 		let mut touched = Touched::default();
 		newest_first[position..].iter().for_each(|delta| touched.record(&delta.kind));
-		for (original, copy) in newest_first[..position].iter().rev().zip(&mut copies) {
-			self.document.history.push(copy.clone());
-			self.carry_attributes(original, copy.id);
+		for (copy, _) in copies.iter().zip(&sources).filter(|(_, (original, _))| original.is_none()) {
+			touched.record(&copy.kind);
+		}
+		// A kept op minted on its own parent is the original, attributes and all
+		for copy in &copies {
+			if !self.document.history.contains(copy.id) {
+				self.document.history.push(copy.clone());
+			}
+		}
+		for (&(original, closing), copy) in sources.iter().zip(&copies) {
+			if let Some(original) = original {
+				self.carry_attributes(original, copy.id, closing);
+			}
+		}
+		for copy in &mut copies {
 			if let Some(carried) = self.document.history.get(copy.id) {
 				*copy = carried.clone();
 			}
@@ -474,9 +542,6 @@ impl Session {
 		self.document.redo_stack.clear();
 		self.document.rebuild_working();
 		self.runtime_base = None;
-		if let Some(head) = self.document.head {
-			self.publish_up_to(head);
-		}
 		Ok((
 			HeadMove {
 				from,
@@ -487,14 +552,15 @@ impl Session {
 		))
 	}
 
-	/// Move the shared head back to its ancestor `target`, leaving the line since as a branch. Returns the move to
-	/// broadcast and what the steps left behind named. Only the retirer does this; a guest asks it to.
+	/// Move the shared head to `target`, back to an ancestor or over to a branch, leaving the line it was on as a
+	/// branch. Returns the move to broadcast and what the steps between the two lines named. Only the retirer does
+	/// this; a guest asks it to.
 	pub fn move_head_to(&mut self, target: Rev) -> Result<(HeadMove, Touched), CrdtError> {
 		let from = self.document.head;
 		if from == Some(target) {
 			return Err(CrdtError::NothingToUndo);
 		}
-		let touched = self.touched_since(Some(target))?;
+		let touched = self.touched_between_lines(Some(target))?;
 		let snapshot = self.fold_at(Some(target))?;
 
 		self.document.head = Some(target);
@@ -502,7 +568,6 @@ impl Session {
 		self.document.redo_stack.clear();
 		self.document.rebuild_working();
 		self.runtime_base = None;
-		self.publish_up_to(target);
 		Ok((
 			HeadMove {
 				from,
@@ -514,8 +579,8 @@ impl Session {
 	}
 
 	/// Follow a peer's [`HeadMove`], returning what the walked-over ops named. Changes nothing when the head is not
-	/// where the move started, since this peer has then diverged, or when the copies don't chain from an ancestor of
-	/// the head to the move's head.
+	/// where the move started, since this peer has then diverged, or when the copies don't chain from a known rev to the
+	/// move's head.
 	pub fn apply_head_move(&mut self, moved: &HeadMove) -> Result<Touched, CrdtError> {
 		if self.document.head != moved.from {
 			return Err(CrdtError::CursorMismatch {
@@ -524,7 +589,12 @@ impl Session {
 			});
 		}
 		let base = moved.copies.first().map_or(moved.head, |copy| copy.parent);
-		let touched = self.touched_since(base)?;
+		// Copies are minted again on the line being left, so they start from one of its steps
+		let copies_off_the_line = !moved.copies.is_empty() && base.is_some_and(|base| !self.document.history.ancestors(moved.from).contains(&base));
+		if copies_off_the_line {
+			return Err(CrdtError::MalformedHeadMove);
+		}
+		let touched = self.touched_between_lines(base)?;
 		let mut tip = base;
 		for copy in &moved.copies {
 			if copy.parent != tip || matches!(copy.kind, RegistryDelta::Merge { .. }) {
@@ -568,26 +638,26 @@ impl Session {
 		touched
 	}
 
-	/// What the deltas on the head's line but not on `base`'s named, merged branches included. Fails unless `base` is
-	/// on the head's line.
-	fn touched_since(&self, base: Option<Rev>) -> Result<Touched, CrdtError> {
+	/// What the deltas on just one of the head's and `other`'s lines named, merged branches included.
+	fn touched_between_lines(&self, other: Option<Rev>) -> Result<Touched, CrdtError> {
 		let history = &self.document.history;
-		let line = history.ancestors(self.document.head);
-		if let Some(base) = base
-			&& !line.contains(&base)
+		if let Some(other) = other
+			&& !history.contains(other)
 		{
-			return Err(CrdtError::NotAncestor(base));
+			return Err(CrdtError::NotFoundInHistory(other));
 		}
-		let kept = history.ancestors(base);
+		let line = history.ancestors(self.document.head);
+		let other_line = history.ancestors(other);
 		let mut touched = Touched::default();
-		for delta in history.iter().filter(|delta| line.contains(&delta.id) && !kept.contains(&delta.id)) {
+		for delta in history.iter().filter(|delta| line.contains(&delta.id) != other_line.contains(&delta.id)) {
 			touched.record(&delta.kind);
 		}
 		Ok(touched)
 	}
 
 	/// Mint a dropped interaction's deltas again on top of the line as one interaction. They keep their
-	/// original stamps, so a field someone wrote since keeps the newer value. Returns the new revs.
+	/// original stamps, so a field someone wrote since keeps the newer value, and the graph is repaired where that
+	/// left it broken (see [`repair_ops`](crate::repair::repair_ops)). Returns the new revs.
 	pub fn restore_interaction(&mut self, dropped: Rev) -> Result<Vec<Rev>, CrdtError> {
 		let base = self.interaction_start_parent(dropped, false).ok_or(CrdtError::NotUndoable(dropped))?;
 		let mut originals = Vec::new();
@@ -599,10 +669,32 @@ impl Session {
 			originals.push(delta);
 		}
 		originals.reverse();
-		let revs = self.commit_ops_authored_at(originals.iter().map(|delta| (delta.kind.clone(), Some(delta.timestamp))), true)?;
+		let before = self.document.retired_snapshot.clone();
+		let mut revs = self.commit_ops_authored_at(originals.iter().map(|delta| (delta.kind.clone(), Some(delta.timestamp))), true)?;
+		let replayed: Vec<RegistryDelta> = originals.iter().map(|delta| delta.kind.clone()).collect();
+		let deleted: HashSet<NodeId> = replayed
+			.iter()
+			.filter_map(|op| match op {
+				RegistryDelta::RemoveNode { id, .. } => Some(*id),
+				_ => None,
+			})
+			.collect();
+		let repairs = crate::repair::repair_ops(
+			&before,
+			&self.document.retired_snapshot,
+			&self.fold_scratch_at(Some(dropped))?.working_registry,
+			&replayed,
+			&deleted,
+			&self.known_inputs(),
+		);
+		let author = originals.last().map_or(self.document.peer, |delta| delta.author);
+		let repaired = self.commit_repairs(repairs, author)?;
+		let closing = repaired.last().copied();
 		for (original, &rev) in originals.iter().zip(&revs) {
-			self.carry_attributes(original, rev);
+			let closes = original.id == dropped;
+			self.carry_attributes(original, rev, closing.filter(|_| closes));
 		}
+		revs.extend(repaired);
 		if let Some(&last) = revs.last() {
 			self.mark_interaction_end(last);
 		}
@@ -649,6 +741,11 @@ impl Session {
 			scratch.apply_op_with(RegistryTarget::Working, delta.kind.clone(), delta.timestamp, ApplyMode::Idempotent)?;
 		}
 		Ok(scratch)
+	}
+
+	/// The document as it was once `rev` was done, folded from history.
+	pub fn registry_at(&self, rev: Rev) -> Result<Registry, CrdtError> {
+		Ok(self.fold_scratch_at(Some(rev))?.working_registry)
 	}
 
 	pub fn history_len(&self) -> usize {
@@ -942,14 +1039,72 @@ impl Session {
 		}
 	}
 
-	/// Give a minted copy the attributes and retirement time of the delta it stands for.
-	fn carry_attributes(&mut self, original: &Delta, copy: Rev) {
-		if let Some(wall_ms) = original.retired_at() {
-			self.document.history.set_retired_at(copy, wall_ms);
+	/// Give a minted copy the attributes and retirement time of its original. The interaction end and action move to
+	/// `closing` when repairs after the copy now end the interaction.
+	fn carry_attributes(&mut self, original: &Delta, copy: Rev, closing: Option<Rev>) {
+		use crate::attr::delta::{ACTION, INTERACTION_END};
+
+		for rev in std::iter::once(copy).chain(closing) {
+			if let Some(wall_ms) = original.retired_at() {
+				self.document.history.set_retired_at(rev, wall_ms);
+			}
 		}
 		for (key, value) in original.attributes.live() {
-			self.document.history.annotate(copy, key, value.value.clone(), value.timestamp);
+			let moved = closing.filter(|_| key == INTERACTION_END || key == ACTION);
+			self.document.history.annotate(moved.unwrap_or(copy), key, value.value.clone(), value.timestamp);
 		}
+	}
+
+	/// Each node's network and newest primary input, and each input's newest value, anywhere in history, branches included.
+	fn known_inputs(&self) -> crate::repair::KnownInputs {
+		let mut networks: HashMap<NodeId, (TimeStamp, NetworkId)> = HashMap::new();
+		let mut primary: HashMap<NodeId, (TimeStamp, Option<crate::NodeInput>)> = HashMap::new();
+		let mut values: HashMap<(NodeId, u32), (TimeStamp, crate::NodeInput)> = HashMap::new();
+		for delta in self.document.history.iter() {
+			let whole_list = |slots: &[crate::InputSlot]| -> Vec<(u32, crate::NodeInput)> { slots.iter().enumerate().map(|(index, slot)| (index as u32, slot.input.clone())).collect() };
+			// The inputs the delta writes, and whether it writes the whole list, so an empty one ends the primary input
+			let (id, written, whole) = match &delta.kind {
+				RegistryDelta::AddNode { id, node } | RegistryDelta::RemoveNode { id, snapshot: node } => {
+					if networks.get(id).is_none_or(|(newest, _)| *newest < delta.timestamp) {
+						networks.insert(*id, (delta.timestamp, node.network));
+					}
+					(*id, whole_list(&node.inputs), true)
+				}
+				RegistryDelta::ChangeNodeInput { id, index, new_input } => (*id, vec![(*index, new_input.clone())], false),
+				RegistryDelta::SetNodeInputs { id, inputs } => (*id, whole_list(inputs), true),
+				_ => continue,
+			};
+			let newer = |newest: &TimeStamp| *newest < delta.timestamp;
+
+			let first = written.iter().find(|(index, _)| *index == 0).map(|(_, input)| input.clone());
+			if (whole || first.is_some()) && primary.get(&id).is_none_or(|(newest, _)| newer(newest)) {
+				primary.insert(id, (delta.timestamp, first));
+			}
+			for (index, input) in written {
+				if !matches!(input, crate::NodeInput::Node { .. }) && values.get(&(id, index)).is_none_or(|(newest, _)| newer(newest)) {
+					values.insert((id, index), (delta.timestamp, input));
+				}
+			}
+		}
+
+		crate::repair::KnownInputs {
+			primary: primary.into_iter().filter_map(|(id, (_, input))| Some((id, (networks.get(&id)?.1, input?)))).collect(),
+			values: values.into_iter().map(|(slot, (_, input))| (slot, input)).collect(),
+		}
+	}
+
+	/// Commit repair ops on top of the line, authored by whoever made the interaction they finish.
+	fn commit_repairs(&mut self, ops: Vec<RegistryDelta>, author: PeerId) -> Result<Vec<Rev>, CrdtError> {
+		let mut revs = Vec::with_capacity(ops.len());
+		for op in ops {
+			let reverse = crate::prior::capture(&self.document.retired_snapshot, &op);
+			let delta = Delta::new(self.document.head, author, self.document.clock.tick(), op, reverse);
+			self.document.apply_op_with(RegistryTarget::Retired, delta.kind.clone(), delta.timestamp, ApplyMode::Strict)?;
+			self.document.head = Some(delta.id);
+			revs.push(delta.id);
+			self.document.history.push(delta);
+		}
+		Ok(revs)
 	}
 
 	/// Low-level: set a local annotation attribute (e.g. a commit message) on a retired delta in place.
@@ -1416,8 +1571,6 @@ pub enum CrdtError {
 	NotUndoable(Rev),
 	#[error("Cursor is at {found:?}, the move expected {expected:?}")]
 	CursorMismatch { expected: Option<Rev>, found: Option<Rev> },
-	#[error("Delta {0} is not on the head's line")]
-	NotAncestor(Rev),
 	#[error("Head move copies do not chain from its base to its head")]
 	MalformedHeadMove,
 	#[error("Node {0} already exists")]

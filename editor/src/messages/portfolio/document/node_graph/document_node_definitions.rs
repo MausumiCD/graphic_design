@@ -140,18 +140,6 @@ static DOCUMENT_NODE_TYPES: once_cell::sync::Lazy<HashMap<DefinitionIdentifier, 
 fn document_node_definitions() -> HashMap<DefinitionIdentifier, DocumentNodeDefinition> {
 	let custom = vec![
 		DocumentNodeDefinition {
-			identifier: "Custom Node",
-			version: 1,
-			category: "Routing",
-			icon: Some("NodeCustomNode"),
-			node_template: NodeTemplate {
-				implementation: NodeTemplateImplementation::Network(NodeNetworkTemplate::default()),
-				..Default::default()
-			},
-			description: Cow::Borrowed("An empty node network you can use to create your own custom nodes."),
-			inspector: None,
-		},
-		DocumentNodeDefinition {
 			identifier: "Merge",
 			version: 1,
 			category: "Graphic",
@@ -688,6 +676,7 @@ fn static_node_inspector() -> NodeInspector {
 	map.insert("hue_saturation_inspector".to_string(), Box::new(node_inspector::hue_saturation_inspector));
 	map.insert("black_and_white_inspector".to_string(), Box::new(node_inspector::black_and_white_inspector));
 	map.insert("threshold_inspector".to_string(), Box::new(node_inspector::threshold_inspector));
+	map.insert("blend_if_inspector".to_string(), Box::new(node_inspector::blend_if_inspector));
 	map.insert("vibrance_inspector".to_string(), Box::new(node_inspector::vibrance_inspector));
 	map.insert("color_balance_inspector".to_string(), Box::new(node_inspector::color_balance_inspector));
 	map.insert("fill_inspector".to_string(), Box::new(node_inspector::fill_inspector));
@@ -701,6 +690,8 @@ fn static_node_inspector() -> NodeInspector {
 	map.insert("grid_inspector".to_string(), Box::new(node_inspector::grid_inspector));
 	map.insert("spiral_inspector".to_string(), Box::new(node_inspector::spiral_inspector));
 	map.insert("sample_polyline_inspector".to_string(), Box::new(node_inspector::sample_polyline_inspector));
+	map.insert("sharpen_inspector".to_string(), Box::new(node_inspector::sharpen_inspector));
+	map.insert("displace_inspector".to_string(), Box::new(node_inspector::displace_inspector));
 	map
 }
 
@@ -708,6 +699,15 @@ type InputInspector = HashMap<String, Box<dyn Fn(NodeId, usize, &mut NodeInspect
 
 // TODO: Replace with `core::cell::LazyCell` (<https://doc.rust-lang.org/core/cell/struct.LazyCell.html>) or similar
 static INPUT_OVERRIDES: once_cell::sync::Lazy<InputInspector> = once_cell::sync::Lazy::new(static_input_inspector);
+
+/// The metadata of the proto node's field at `index`, cloned so the lock is released before the row is built, which locks the node metadata again.
+fn proto_node_field(node_id: NodeId, index: usize, context: &mut NodeInspectorContext) -> Option<registry::FieldMetadata> {
+	context
+		.network_interface
+		.implementation(&node_id, context.selection_network_path)
+		.and_then(|implementation| if let DocumentNodeImplementation::ProtoNode(id) = implementation { Some(id) } else { None })
+		.and_then(|proto_node_identifier| registry::NODE_METADATA.lock().ok()?.get(proto_node_identifier)?.fields.get(index).cloned())
+}
 
 /// Defines the logic for inputs to display a custom Inspector widget.
 fn static_input_inspector() -> InputInspector {
@@ -873,6 +873,82 @@ fn static_input_inspector() -> InputInspector {
 		}),
 	);
 	map.insert(
+		// A slider for a periodic number like an angle, whose soft bounds span one period, wrapping a typed number past either end back into them
+		"wrapping_slider".to_string(),
+		Box::new(|node_id, index, context| {
+			let field = proto_node_field(node_id, index, context);
+
+			let mut number_input = NumberInput::default().mode_increment();
+			let mut period = None;
+			if let Some(field) = field {
+				if let Some(unit) = field.unit {
+					number_input = number_input.unit(unit);
+				}
+				if let Some(display_decimal_places) = field.number_display_decimal_places {
+					number_input = number_input.display_decimal_places(display_decimal_places);
+				}
+				if let Some(number_step) = field.number_step {
+					number_input = number_input.step(number_step);
+				}
+				period = field.number_soft_min.zip(field.number_soft_max);
+			}
+
+			let parameter_widgets_info = ParameterWidgetsInfo::at_index(node_id, index, true, context);
+			let row = match period {
+				Some((min, max)) if min.is_finite() && max.is_finite() && min < max => {
+					let default = node_inspector::definition_default_number(&parameter_widgets_info);
+					node_inspector::wrapping_slider_widget(parameter_widgets_info, number_input, SliderRange { min, max, default })
+				}
+				_ => {
+					log::error!("A wrapping slider needs finite soft bounds at both ends");
+					node_inspector::number_widget(parameter_widgets_info, number_input)
+				}
+			};
+			Ok(vec![LayoutGroup::row(row)])
+		}),
+	);
+	map.insert(
+		// A slider across the soft bounds (or the hard ones where a soft one is absent), beside a number input that types past them up to the hard bounds
+		"slider".to_string(),
+		Box::new(|node_id, index, context| {
+			let field = proto_node_field(node_id, index, context);
+
+			let mut number_input = NumberInput::default().mode_increment();
+			let mut extent = None;
+			if let Some(field) = field {
+				if let Some(unit) = field.unit {
+					number_input = number_input.unit(unit);
+				}
+				if let Some(display_decimal_places) = field.number_display_decimal_places {
+					number_input = number_input.display_decimal_places(display_decimal_places);
+				}
+				if let Some(number_step) = field.number_step {
+					number_input = number_input.step(number_step);
+				}
+				if let Some(min) = field.number_hard_min {
+					number_input = number_input.min(min);
+				}
+				if let Some(max) = field.number_hard_max {
+					number_input = number_input.max(max);
+				}
+				extent = field.number_soft_min.or(field.number_hard_min).zip(field.number_soft_max.or(field.number_hard_max));
+			}
+
+			let parameter_widgets_info = ParameterWidgetsInfo::at_index(node_id, index, true, context);
+			let row = match extent {
+				Some((min, max)) if min.is_finite() && max.is_finite() && min < max => {
+					let default = node_inspector::definition_default_number(&parameter_widgets_info);
+					node_inspector::slider_widget(parameter_widgets_info, number_input, SliderRange { min, max, default })
+				}
+				_ => {
+					log::error!("A slider needs finite bounds at both ends");
+					node_inspector::number_widget(parameter_widgets_info, number_input)
+				}
+			};
+			Ok(vec![LayoutGroup::row(row)])
+		}),
+	);
+	map.insert(
 		// A type-witness input, whose stored value's type selects the node's row: the dropdown lists the types the rows accept there
 		"type_choice".to_string(),
 		Box::new(|node_id, index, context| Ok(vec![node_inspector::type_choice_widget(ParameterWidgetsInfo::at_index(node_id, index, true, context))])),
@@ -924,6 +1000,7 @@ fn static_input_inspector() -> InputInspector {
 				&unit,
 				min,
 				is_integer,
+				false,
 			)])
 		}),
 	);
@@ -1029,7 +1106,7 @@ fn static_input_inspector() -> InputInspector {
 		"noise_inspector_fractal_weighted_strength".to_string(),
 		Box::new(|node_id, index, context| {
 			let (fractal_active, coherent_noise_active, _, _, _, domain_warp_only_fractal_type_wrongly_active) = node_inspector::query_noise_pattern_state(node_id, context)?;
-			let fractal_weighted_strength = node_inspector::range_slider_widget(
+			let fractal_weighted_strength = node_inspector::slider_widget(
 				ParameterWidgetsInfo::at_index(node_id, index, true, context),
 				NumberInput::default()
 					.min(0.)
@@ -1075,6 +1152,49 @@ fn static_input_inspector() -> InputInspector {
 				.disabled(!coherent_noise_active || !cellular_noise_active)
 				.inspector_row();
 			Ok(vec![cellular_return_type])
+		}),
+	);
+	map.insert(
+		"mandelbrot_inspector_frequency".to_string(),
+		Box::new(|node_id, index, context| {
+			let tendrils_or_rays = node_inspector::query_mandelbrot_tendrils_or_rays(node_id, context)?;
+			let frequency = node_inspector::number_widget(
+				ParameterWidgetsInfo::at_index(node_id, index, true, context),
+				NumberInput::default().min(1.).max(64.).is_integer(true).disabled(!tendrils_or_rays),
+			);
+			Ok(vec![frequency.into()])
+		}),
+	);
+	map.insert(
+		"mandelbrot_inspector_mandelbrot_slice".to_string(),
+		Box::new(|node_id, index, context| {
+			let mandelbrot_to_julia = node_inspector::query_mandelbrot_to_julia(node_id, context)?;
+			let mandelbrot_slice = ParameterWidgetsInfo::at_index(node_id, index, true, context);
+			Ok(vec![node_inspector::vec2_widget(
+				mandelbrot_slice,
+				"X",
+				"Y",
+				"",
+				None,
+				false,
+				mandelbrot_to_julia.is_some_and(|percent| percent >= 100.),
+			)])
+		}),
+	);
+	map.insert(
+		"mandelbrot_inspector_julia_slice".to_string(),
+		Box::new(|node_id, index, context| {
+			let mandelbrot_to_julia = node_inspector::query_mandelbrot_to_julia(node_id, context)?;
+			let julia_slice = ParameterWidgetsInfo::at_index(node_id, index, true, context);
+			Ok(vec![node_inspector::vec2_widget(
+				julia_slice,
+				"X",
+				"Y",
+				"",
+				None,
+				false,
+				mandelbrot_to_julia.is_some_and(|percent| percent <= 0.),
+			)])
 		}),
 	);
 	map.insert(
@@ -1179,6 +1299,7 @@ fn static_input_inspector() -> InputInspector {
 				" px",
 				None,
 				false,
+				false,
 			)])
 		}),
 	);
@@ -1192,6 +1313,7 @@ fn static_input_inspector() -> InputInspector {
 				"H",
 				"x",
 				None,
+				false,
 				false,
 			)])
 		}),
@@ -1311,7 +1433,7 @@ fn static_input_inspector() -> InputInspector {
 		"vec2_uv".to_string(),
 		Box::new(|node_id, index, context| {
 			let parameter_widgets_info = ParameterWidgetsInfo::at_index(node_id, index, true, context);
-			Ok(vec![node_inspector::vec2_widget(parameter_widgets_info, "U", "V", "", None, false)])
+			Ok(vec![node_inspector::vec2_widget(parameter_widgets_info, "U", "V", "", None, false, false)])
 		}),
 	);
 	map

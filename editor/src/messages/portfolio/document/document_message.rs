@@ -11,7 +11,7 @@ use crate::messages::portfolio::document::utility_types::misc::{AlignAggregate, 
 use crate::messages::portfolio::document::utility_types::network_interface::{ChainNodeCopy, NodeTemplate};
 use crate::messages::portfolio::utility_types::PanelType;
 use crate::messages::prelude::*;
-use glam::{DAffine2, IVec2, UVec2};
+use glam::{DAffine2, DVec2, IVec2, UVec2};
 use graph_craft::document::NodeId;
 use graphene_std::Appearance;
 use graphene_std::list::Item;
@@ -62,6 +62,9 @@ pub enum DocumentMessage {
 	ChangeHistoryLine {
 		rev: document_graph_storage::Rev,
 		change: crate::messages::portfolio::history::utility_types::LineChange,
+	},
+	PreviewHistoryStep {
+		rev: Option<document_graph_storage::Rev>,
 	},
 	DocumentStructureChanged,
 	DrawArtboardOverlays {
@@ -334,6 +337,7 @@ pub enum DocumentMessage {
 	},
 	UpdateEffectsReach {
 		effects_reach: HashMap<NodeId, f64>,
+		effects_frames: HashMap<NodeId, [DVec2; 2]>,
 	},
 	Undo,
 	UngroupSelectedLayers,

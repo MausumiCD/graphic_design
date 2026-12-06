@@ -12,6 +12,7 @@ use graph_craft::document::DocumentNode;
 use graph_craft::document::{DocumentNodeImplementation, NodeInput, value::TaggedValue};
 use graph_craft::{Type, concrete, item, list};
 use graphene_std::Color;
+use graphene_std::NodeParameter;
 use graphene_std::ParameterRef;
 use graphene_std::ProtoNodeIdentifier;
 use graphene_std::extract_xy::XY;
@@ -538,8 +539,9 @@ const NODE_REPLACEMENTS: &[NodeReplacement<'static>] = &[
 			"graphene_core::raster::ChannelMixerNode",
 		],
 	},
+	// Color Overlay became Paint Overlay, whose paint input takes the old color input's value as a solid paint
 	NodeReplacement {
-		node: graphene_std::raster_nodes::blending_nodes::color_overlay::IDENTIFIER,
+		node: graphene_std::blending_nodes::effects::paint_overlay::IDENTIFIER,
 		aliases: &[
 			"graphene_raster_nodes::adjustments::ColorOverlayNode",
 			"graphene_raster_nodes::generate_curves::ColorOverlayNode",
@@ -547,6 +549,7 @@ const NODE_REPLACEMENTS: &[NodeReplacement<'static>] = &[
 			"graphene_core::raster::adjustments::ColorOverlayNode",
 			"raster_nodes::generate_curves::ColorOverlayNode",
 			"graphene_raster_nodes::blending_nodes::ColorOverlayNode",
+			"raster_nodes::blending_nodes::ColorOverlayNode",
 		],
 	},
 	NodeReplacement {
@@ -651,8 +654,13 @@ const NODE_REPLACEMENTS: &[NodeReplacement<'static>] = &[
 		aliases: &["graphene_raster_nodes::std_nodes::MandelbrotNode", "graphene_std::raster::MandelbrotNode"],
 	},
 	NodeReplacement {
-		node: graphene_std::raster_nodes::std_nodes::mask::IDENTIFIER,
-		aliases: &["graphene_raster_nodes::std_nodes::MaskNode", "graphene_std::raster::MaskNode", "graphene_std::raster::MaskImageNode"],
+		node: graphene_std::blending_nodes::masks::mask::IDENTIFIER,
+		aliases: &[
+			"raster_nodes::std_nodes::MaskNode",
+			"graphene_raster_nodes::std_nodes::MaskNode",
+			"graphene_std::raster::MaskNode",
+			"graphene_std::raster::MaskImageNode",
+		],
 	},
 	NodeReplacement {
 		node: graphene_std::raster_nodes::adjustments::posterize::IDENTIFIER,
@@ -1279,12 +1287,15 @@ pub fn document_migration_upgrades(document: &mut DocumentMessageHandler, reset_
 				if *new == graphene_std::vector::weld::IDENTIFIER {
 					reset_default_display_name(document, node_id, &network_path, "Merge by Distance");
 				}
+				if *new == graphene_std::blending_nodes::effects::paint_overlay::IDENTIFIER {
+					reset_default_display_name(document, node_id, &network_path, "Color Overlay");
+				}
 			}
 		}
 	}
 
 	// The "Transform" wrapper network was replaced with the `transform` proto node directly. Convert old `Network("Transform")` instances to the proto node, forwarding the 5 user-facing inputs (Value, Translation, Rotation, Scale, Skew) and dropping the legacy migration sentinels (Origin Offset, Scale Appearance) at indices 5 and 6 if present.
-	// Some old documents store it as a Custom Node subgraph with no reference, where a Monitor feeds the Transform proto node. Those are converted the same way.
+	// Some old documents store it as a subgraph with no reference, where a Monitor feeds the Transform proto node. Those are converted the same way.
 	// Pre-pass for the same reason as the Brush migration above: replacing the outer Transform's network impl orphans its child paths.
 	let transform_layers: Vec<(NodeId, Vec<NodeId>, usize)> = document
 		.network_interface
@@ -1331,7 +1342,7 @@ pub fn document_migration_upgrades(document: &mut DocumentMessageHandler, reset_
 						if let Some(transform_position) = document.network_interface.position(node_id, network_path) {
 							let multiply_position = transform_position + IVec2::new(-7, 1);
 							document.network_interface.insert_node(multiply_node_id, multiply_template, network_path);
-							document.network_interface.shift_absolute_node_position(&multiply_node_id, multiply_position, network_path);
+							document.network_interface.shift_node(&multiply_node_id, multiply_position, network_path);
 							document
 								.network_interface
 								.insert_node_between(&multiply_node_id, &InputConnector::node_at_index(*node_id, 2), 0, network_path);
@@ -1530,9 +1541,7 @@ pub fn document_migration_upgrades(document: &mut DocumentMessageHandler, reset_
 			let math_position = document.network_interface.position(node_id, network_path);
 			document.network_interface.insert_node(extend_node_id, extend_template, network_path);
 			if let Some(math_position) = math_position {
-				document
-					.network_interface
-					.shift_absolute_node_position(&extend_node_id, math_position + IVec2::new(-7, 1), network_path);
+				document.network_interface.shift_node(&extend_node_id, math_position + IVec2::new(-7, 1), network_path);
 			}
 			document
 				.network_interface
@@ -1739,7 +1748,7 @@ pub fn document_migration_upgrades(document: &mut DocumentMessageHandler, reset_
 				.set_input(&InputConnector::node_at_index(inverse_tangent_id, 0), NodeInput::node(*node_id, 1), network_path);
 
 			if let Some(position) = document.network_interface.position(node_id, network_path) {
-				document.network_interface.shift_absolute_node_position(&inverse_tangent_id, position + IVec2::new(7, 0), network_path);
+				document.network_interface.shift_node(&inverse_tangent_id, position + IVec2::new(7, 0), network_path);
 			}
 
 			// Move the tangent node's downstream connections from its old single output to the inserted angle conversion
@@ -1761,6 +1770,8 @@ pub fn document_migration_upgrades(document: &mut DocumentMessageHandler, reset_
 			.then_some(*node_id)
 		})
 		.collect();
+
+	migrate_custom_node_subgraphs(document);
 
 	// Apply upgrades to each unmodified node, except those inside the read-only built-in subgraphs
 	let nodes = document
@@ -1852,7 +1863,66 @@ pub fn document_migration_upgrades(document: &mut DocumentMessageHandler, reset_
 		if text_was_in_chain {
 			document.network_interface.force_set_upstream_to_chain(&converter_id, network_path);
 		} else if let Some(text_position) = document.network_interface.position(node_id, network_path) {
-			document.network_interface.shift_absolute_node_position(&converter_id, text_position + IVec2::new(7, 0), network_path);
+			document.network_interface.shift_node(&converter_id, text_position + IVec2::new(7, 0), network_path);
+		}
+	}
+
+	// Noise Pattern and Mandelbrot once drew images cut off at a square, 100 units for a clipped Noise Pattern and 1 for Mandelbrot, where their
+	// patterns now fill the plane. An old Noise Pattern has a Clip toggle, after the primary input or first from before that input existed,
+	// and an old Mandelbrot lacks the primary input. Each takes the current inputs, with a square filled by its pattern where it was cut off.
+	let old_pattern_nodes = document
+		.network_interface
+		.document_network()
+		.recursive_nodes()
+		.filter_map(|(node_id, node, path)| {
+			let reference = document.network_interface.reference(node_id, &path)?;
+			let clipped = |clip_index: usize| !matches!(node.inputs.get(clip_index).and_then(|input| input.as_value()), Some(TaggedValue::Bool(false)));
+
+			if reference == DefinitionIdentifier::ProtoNode(graphene_std::raster_nodes::std_nodes::noise_pattern::IDENTIFIER) {
+				let starts_with_clip = matches!(node.inputs.first().and_then(|input| input.as_value()), Some(TaggedValue::Bool(_)));
+				let clip_index = match node.inputs.len() {
+					16 => 1,
+					15 if starts_with_clip => 0,
+					_ => return None,
+				};
+				return Some((*node_id, path, reference, Some(clip_index), clipped(clip_index).then_some(100.)));
+			}
+			if reference == DefinitionIdentifier::ProtoNode(graphene_std::raster_nodes::std_nodes::mandelbrot::IDENTIFIER) && node.inputs.is_empty() {
+				return Some((*node_id, path, reference, None, Some(1.)));
+			}
+			None
+		})
+		.collect::<Vec<_>>();
+	for (node_id, network_path, reference, clip_index, clipped_size) in &old_pattern_nodes {
+		let Some(definition) = resolve_document_node_type(reference) else { continue };
+		let mut node_template = definition.default_node_template();
+		document.network_interface.replace_implementation(node_id, network_path, &mut node_template);
+		let Some(old_inputs) = document.network_interface.replace_inputs(node_id, network_path, &mut node_template) else {
+			continue;
+		};
+
+		// The primary input comes before the Clip toggle where there is one, and the noise settings follow it in the current inputs' order
+		if let Some(clip_index) = clip_index {
+			if *clip_index == 1
+				&& let Some(primary) = old_inputs.first()
+			{
+				document.network_interface.set_input(&InputConnector::node_at_index(*node_id, 0), primary.clone(), network_path);
+			}
+			for (offset, input) in old_inputs.iter().skip(clip_index + 1).enumerate() {
+				document.network_interface.set_input(&InputConnector::node_at_index(*node_id, 1 + offset), input.clone(), network_path);
+			}
+		}
+
+		if let Some(size) = clipped_size {
+			fill_square_with_pattern(document, node_id, network_path, *size);
+		}
+		if *reference == DefinitionIdentifier::ProtoNode(graphene_std::raster_nodes::std_nodes::mandelbrot::IDENTIFIER) {
+			move_mandelbrot_to_old_origin(document, node_id, network_path);
+		}
+
+		// Only a Noise Pattern old enough to have the Clip toggle is surely from before it wrote gamma-encoded grays
+		if *reference == DefinitionIdentifier::ProtoNode(graphene_std::raster_nodes::std_nodes::noise_pattern::IDENTIFIER) {
+			read_noise_through_gamma_correction(document, node_id, network_path);
 		}
 	}
 
@@ -1908,11 +1978,168 @@ pub fn document_migration_upgrades(document: &mut DocumentMessageHandler, reset_
 	// Last, so the rest of the graph is upgraded enough to compile when each Copy to Points node's content type is resolved
 	migrate_copy_to_points_nodes(document);
 
+	document.network_interface.convert_positions_to_relative();
+
 	// Bringing an old document up to date is not a set of edits on it, it is how the document arrives.
 	// The upgrades run through the ordinary mutators, so the store records them; dropping what they
 	// recorded leaves the opened document as the baseline rather than as a pile of changes to itself.
 	document.network_interface.discard_deltas();
 	document.require_whole_document_stage();
+}
+
+/// Splices a rectangle filled with the pattern node's output onto the wires leaving it, covering the square from the origin of the pattern's space out to `size`.
+/// The rectangle is centered on its origin, so a Transform moves it onto the square, and the paint is moved back by the same amount to stay in place.
+fn fill_square_with_pattern(document: &mut DocumentMessageHandler, pattern_node_id: &NodeId, network_path: &[NodeId], size: f64) -> Option<()> {
+	let downstream_consumers: Vec<InputConnector> = document
+		.network_interface
+		.outward_wires(network_path)
+		.and_then(|wires| wires.get(&OutputConnector::node(*pattern_node_id, 0)))
+		.cloned()
+		.unwrap_or_default();
+	if downstream_consumers.is_empty() {
+		return Some(());
+	}
+	let was_in_chain = document.network_interface.is_chain(pattern_node_id, network_path);
+
+	let template = |identifier| resolve_document_node_type(&DefinitionIdentifier::ProtoNode(identifier)).map(|definition| definition.default_node_template());
+	let rectangle_template = template(graphene_std::vector::generator_nodes::rectangle::IDENTIFIER)?;
+	let fill_template = template(graphene_std::vector_nodes::fill::IDENTIFIER)?;
+	let transform_template = template(graphene_std::transform_nodes::transform::IDENTIFIER)?;
+
+	let [rectangle_id, fill_id, paint_transform_id, placement_transform_id] = [(); 4].map(|_| NodeId::new());
+	document.network_interface.insert_node(rectangle_id, rectangle_template, network_path);
+	document.network_interface.insert_node(fill_id, fill_template, network_path);
+	document.network_interface.insert_node(paint_transform_id, transform_template.clone(), network_path);
+	document.network_interface.insert_node(placement_transform_id, transform_template, network_path);
+
+	let set_value = |document: &mut DocumentMessageHandler, node_id: NodeId, index: usize, value: TaggedValue| {
+		document
+			.network_interface
+			.set_input(&InputConnector::node_at_index(node_id, index), NodeInput::value(value, false), network_path);
+	};
+	let wire = |document: &mut DocumentMessageHandler, node_id: NodeId, index: usize, source: NodeId| {
+		document
+			.network_interface
+			.set_input(&InputConnector::node_at_index(node_id, index), NodeInput::node(source, 0), network_path);
+	};
+
+	// The rectangle's width and height, and the half-square translations of the paint and the filled rectangle
+	set_value(document, rectangle_id, 1, TaggedValue::Number(size));
+	set_value(document, rectangle_id, 2, TaggedValue::Number(size));
+	set_value(document, paint_transform_id, 1, TaggedValue::DVec2(DVec2::splat(-size / 2.)));
+	set_value(document, placement_transform_id, 1, TaggedValue::DVec2(DVec2::splat(size / 2.)));
+
+	wire(document, paint_transform_id, 0, *pattern_node_id);
+	wire(document, fill_id, 0, rectangle_id);
+	wire(document, fill_id, 1, paint_transform_id);
+	wire(document, placement_transform_id, 0, fill_id);
+	for consumer in &downstream_consumers {
+		document.network_interface.set_input(consumer, NodeInput::node(placement_transform_id, 0), network_path);
+	}
+
+	// A pattern in a layer chain gives way to the filled rectangle there, moving below to paint it, and otherwise the new nodes sit beside it
+	if was_in_chain {
+		document.network_interface.force_set_upstream_to_chain(&placement_transform_id, network_path);
+
+		if let Some(fill_position) = document.network_interface.position(&fill_id, network_path) {
+			document.network_interface.set_absolute_position(&paint_transform_id, fill_position + IVec2::new(-7, 3), network_path);
+			document.network_interface.set_absolute_position(pattern_node_id, fill_position + IVec2::new(-14, 3), network_path);
+		}
+	} else if let Some(position) = document.network_interface.position(pattern_node_id, network_path) {
+		let offsets = [
+			(paint_transform_id, IVec2::new(7, 0)),
+			(rectangle_id, IVec2::new(7, -3)),
+			(fill_id, IVec2::new(14, 0)),
+			(placement_transform_id, IVec2::new(21, 0)),
+		];
+		for (node_id, offset) in offsets {
+			document.network_interface.set_absolute_position(&node_id, position + offset, network_path);
+		}
+	}
+
+	Some(())
+}
+
+/// Keeps an old Mandelbrot's look now that the complex plane's origin is its pattern's, with a third of a unit's scale and a Transform moving the pattern back to where
+/// the old unit square, which spanned the plane from -2 to 1, put that origin.
+fn move_mandelbrot_to_old_origin(document: &mut DocumentMessageHandler, mandelbrot_node_id: &NodeId, network_path: &[NodeId]) -> Option<()> {
+	let downstream_consumers: Vec<InputConnector> = document
+		.network_interface
+		.outward_wires(network_path)
+		.and_then(|wires| wires.get(&OutputConnector::node(*mandelbrot_node_id, 0)))
+		.cloned()
+		.unwrap_or_default();
+	let transform_template = resolve_document_node_type(&DefinitionIdentifier::ProtoNode(graphene_std::transform_nodes::transform::IDENTIFIER))?.default_node_template();
+
+	let origin_transform_id = NodeId::new();
+	document.network_interface.insert_node(origin_transform_id, transform_template, network_path);
+	document.network_interface.set_input(
+		&InputConnector::node_at_index(*mandelbrot_node_id, graphene_std::raster_nodes::std_nodes::mandelbrot::ScaleInput::INDEX),
+		NodeInput::value(TaggedValue::Number(1. / 3.), false),
+		network_path,
+	);
+	document.network_interface.set_input(
+		&InputConnector::node_at_index(origin_transform_id, 1),
+		NodeInput::value(TaggedValue::DVec2(DVec2::new(2. / 3., 0.5)), false),
+		network_path,
+	);
+
+	document
+		.network_interface
+		.set_input(&InputConnector::node_at_index(origin_transform_id, 0), NodeInput::node(*mandelbrot_node_id, 0), network_path);
+	for consumer in &downstream_consumers {
+		document.network_interface.set_input(consumer, NodeInput::node(origin_transform_id, 0), network_path);
+	}
+
+	// The Transform takes the pattern's place, and the pattern moves before it
+	if let Some(position) = document.network_interface.position(mandelbrot_node_id, network_path) {
+		document.network_interface.set_absolute_position(&origin_transform_id, position, network_path);
+		document.network_interface.set_absolute_position(mandelbrot_node_id, position + IVec2::new(-7, 0), network_path);
+	}
+
+	Some(())
+}
+
+/// Keeps an old Noise Pattern's look now that it writes its value as the gray at that gamma-encoded level rather than as linear light,
+/// with a Gamma Correction at its default gamma of 2.2 turning the new gray back into about the old one wherever the pattern was read.
+fn read_noise_through_gamma_correction(document: &mut DocumentMessageHandler, noise_node_id: &NodeId, network_path: &[NodeId]) -> Option<()> {
+	let downstream_consumers: Vec<InputConnector> = document
+		.network_interface
+		.outward_wires(network_path)
+		.and_then(|wires| wires.get(&OutputConnector::node(*noise_node_id, 0)))
+		.cloned()
+		.unwrap_or_default();
+	if downstream_consumers.is_empty() {
+		return Some(());
+	}
+	let was_in_chain = document.network_interface.is_chain(noise_node_id, network_path);
+	let position = document.network_interface.position(noise_node_id, network_path);
+
+	let gamma_correction_template = resolve_document_node_type(&DefinitionIdentifier::ProtoNode(graphene_std::raster_nodes::adjustments::gamma_correction::IDENTIFIER))?.default_node_template();
+	let gamma_correction_id = NodeId::new();
+	document.network_interface.insert_node(gamma_correction_id, gamma_correction_template, network_path);
+
+	document
+		.network_interface
+		.set_input(&InputConnector::node_at_index(gamma_correction_id, 0), NodeInput::node(*noise_node_id, 0), network_path);
+	for consumer in &downstream_consumers {
+		document.network_interface.set_input(consumer, NodeInput::node(gamma_correction_id, 0), network_path);
+	}
+
+	// A disabled pattern passes its primary input through, so its Gamma Correction is disabled too
+	if !document.network_interface.is_visible(noise_node_id, network_path) {
+		document.network_interface.set_visibility(&gamma_correction_id, network_path, false);
+	}
+
+	// The Gamma Correction takes the pattern's place, and the pattern moves before it
+	if was_in_chain {
+		document.network_interface.force_set_upstream_to_chain(&gamma_correction_id, network_path);
+	} else if let Some(position) = position {
+		document.network_interface.set_absolute_position(&gamma_correction_id, position, network_path);
+		document.network_interface.set_absolute_position(noise_node_id, position + IVec2::new(-7, 0), network_path);
+	}
+
+	Some(())
 }
 
 /// Converts a legacy stroke dash input (a `List<f64>`, single `f64`, or comma/space separated `String`) to the `DashPattern` value type.
@@ -2041,6 +2268,18 @@ fn migrate_node(node_id: &NodeId, node: &DocumentNode, network_path: &[NodeId], 
 		inputs_count = 3;
 	}
 
+	// 'Mask' gained its mode, density, feather, and invert inputs when it learned to mask any graphic, which take the definition's defaults
+	if reference == DefinitionIdentifier::ProtoNode(graphene_std::blending_nodes::masks::mask::IDENTIFIER) && inputs_count == 2 {
+		let definition = resolve_document_node_type(&reference)?;
+		let mut template = definition.default_node_template();
+		document.network_interface.replace_implementation(node_id, network_path, &mut template);
+		let old_inputs = document.network_interface.replace_inputs(node_id, network_path, &mut template)?;
+		for (index, input) in old_inputs.into_iter().enumerate() {
+			document.network_interface.set_input(&InputConnector::node_at_index(*node_id, index), input, network_path);
+		}
+		inputs_count = 6;
+	}
+
 	// Split the legacy combined "Blending" node into a chain of separate Blend Mode, Opacity (now also covers fill), and Clip nodes.
 	// `NODE_REPLACEMENTS` rewrites the old `Blending` proto identifier (and its older aliases) to `blend_mode::IDENTIFIER`, so a leftover
 	// 5-input shape on a Blend Mode node identifies an old Blending node that still needs structural splitting. Sub-nodes whose values
@@ -2151,9 +2390,7 @@ fn migrate_node(node_id: &NodeId, node: &DocumentNode, network_path: &[NodeId], 
 			};
 			let template = definition.default_node_template();
 			document.network_interface.insert_node(new_id, template, network_path);
-			document
-				.network_interface
-				.shift_absolute_node_position(&new_id, base_position + IVec2::new(chain_x_offset, 0), network_path);
+			document.network_interface.shift_node(&new_id, base_position + IVec2::new(chain_x_offset, 0), network_path);
 			chain_x_offset += 7;
 
 			// Splice this node in just before the original downstream input (so each iteration appends to the chain end)
@@ -2210,6 +2447,44 @@ fn migrate_node(node_id: &NodeId, node: &DocumentNode, network_path: &[NodeId], 
 			.set_input(&InputConnector::node_at_index(*node_id, 4), NodeInput::value(TaggedValue::Number(100.), false), network_path);
 
 		inputs_count = 5;
+	}
+
+	// 'Drop Shadow', 'Inner Shadow', and 'Outer Glow' gained a blend mode after their color, set to Normal to keep compositing them as before
+	use graphene_std::blending_nodes::effects::{drop_shadow, inner_shadow, outer_glow};
+	let lacks_blend_mode = |identifier: ProtoNodeIdentifier, count: usize| reference == DefinitionIdentifier::ProtoNode(identifier) && inputs_count == count;
+	if lacks_blend_mode(drop_shadow::IDENTIFIER, 8) || lacks_blend_mode(inner_shadow::IDENTIFIER, 7) || lacks_blend_mode(outer_glow::IDENTIFIER, 7) {
+		let mut node_template = resolve_document_node_type(&reference)?.default_node_template();
+		document.network_interface.replace_implementation(node_id, network_path, &mut node_template);
+		let old_inputs = document.network_interface.replace_inputs(node_id, network_path, &mut node_template)?;
+
+		for (index, input) in old_inputs.into_iter().enumerate() {
+			let index = if index < 2 { index } else { index + 1 };
+			document.network_interface.set_input(&InputConnector::node_at_index(*node_id, index), input, network_path);
+		}
+		let normal = NodeInput::value(TaggedValue::BlendMode(graphene_std::blending::BlendMode::Normal), false);
+		document.network_interface.set_input(&InputConnector::node_at_index(*node_id, 2), normal, network_path);
+
+		inputs_count += 1;
+	}
+
+	// 'Outer Glow' gained Jitter, Noise, and a seed before its contour, set to none to keep the glow smooth
+	if reference == DefinitionIdentifier::ProtoNode(outer_glow::IDENTIFIER) && inputs_count == 8 {
+		let mut node_template = resolve_document_node_type(&reference)?.default_node_template();
+		document.network_interface.replace_implementation(node_id, network_path, &mut node_template);
+		let old_inputs = document.network_interface.replace_inputs(node_id, network_path, &mut node_template)?;
+
+		for (index, input) in old_inputs.into_iter().take(8).enumerate() {
+			let index = if index == 7 { 10 } else { index };
+			document.network_interface.set_input(&InputConnector::node_at_index(*node_id, index), input, network_path);
+		}
+		let smooth = [TaggedValue::Number(0.), TaggedValue::Number(0.), TaggedValue::Integer(0)];
+		for (index, value) in (7..).zip(smooth) {
+			document
+				.network_interface
+				.set_input(&InputConnector::node_at_index(*node_id, index), NodeInput::value(value, false), network_path);
+		}
+
+		inputs_count = 11;
 	}
 
 	// Upgrade the legacy 4-input Fill node (content, fill: Fill, _backup_color, _backup_gradient: Gradient) to the value-model
@@ -2446,7 +2721,6 @@ fn migrate_node(node_id: &NodeId, node: &DocumentNode, network_path: &[NodeId], 
 			(graphene_std::artboard::create_artboard::BackgroundInput.into(), Color::WHITE),
 			(graphene_std::math_nodes::color_value::ColorInput.into(), Color::TRANSPARENT),
 			(graphene_std::raster_nodes::adjustments::black_and_white::TintInput.into(), Color::BLACK),
-			(graphene_std::raster_nodes::blending_nodes::color_overlay::ColorInput.into(), Color::BLACK),
 		];
 		for (parameter, fallback) in conversions {
 			if reference != DefinitionIdentifier::ProtoNode(parameter.node_identifier.clone()) {
@@ -2767,20 +3041,6 @@ fn migrate_node(node_id: &NodeId, node: &DocumentNode, network_path: &[NodeId], 
 		}
 	}
 
-	if reference == DefinitionIdentifier::ProtoNode(graphene_std::raster_nodes::std_nodes::noise_pattern::IDENTIFIER) && inputs_count == 15 {
-		let mut node_template = resolve_document_node_type(&reference)?.default_node_template();
-		document.network_interface.replace_implementation(node_id, network_path, &mut node_template);
-
-		let old_inputs = document.network_interface.replace_inputs(node_id, network_path, &mut node_template)?;
-
-		document
-			.network_interface
-			.set_input(&InputConnector::node_at_index(*node_id, 0), NodeInput::value(TaggedValue::None, false), network_path);
-		for (i, input) in old_inputs.iter().enumerate() {
-			document.network_interface.set_input(&InputConnector::node_at_index(*node_id, i + 1), input.clone(), network_path);
-		}
-	}
-
 	// The Threshold node's luminance calculation input was retired
 	if reference == DefinitionIdentifier::ProtoNode(graphene_std::raster_nodes::adjustments::threshold::IDENTIFIER) && inputs_count == 4 {
 		let mut node_template = resolve_document_node_type(&reference)?.default_node_template();
@@ -2803,6 +3063,18 @@ fn migrate_node(node_id: &NodeId, node: &DocumentNode, network_path: &[NodeId], 
 			document.network_interface.set_input(&InputConnector::node_at_index(*node_id, index), input.clone(), network_path);
 		}
 		inputs_count = 3;
+	}
+
+	// Make Opaque gained a Strength input, set to 100% to keep making the content fully opaque
+	if reference == DefinitionIdentifier::ProtoNode(graphene_std::raster_nodes::adjustments::make_opaque::IDENTIFIER) && inputs_count == 1 {
+		let mut node_template = resolve_document_node_type(&reference)?.default_node_template();
+		document.network_interface.replace_implementation(node_id, network_path, &mut node_template);
+		let old_inputs = document.network_interface.replace_inputs(node_id, network_path, &mut node_template)?;
+		document.network_interface.set_input(&InputConnector::node_at_index(*node_id, 0), old_inputs[0].clone(), network_path);
+		document
+			.network_interface
+			.set_input(&InputConnector::node_at_index(*node_id, 1), NodeInput::value(TaggedValue::Number(100.), false), network_path);
+		inputs_count = 2;
 	}
 
 	// The removed "Brightness/Contrast Classic" node had no Use Classic input, so its three inputs become the unified node with the toggle on
@@ -3224,7 +3496,7 @@ fn migrate_node(node_id: &NodeId, node: &DocumentNode, network_path: &[NodeId], 
 		// Insert the new Merge node into the network
 		document.network_interface.insert_node(merge_node_id, merge_template, network_path);
 		document.network_interface.set_to_node_or_layer(&merge_node_id, network_path, false);
-		document.network_interface.shift_absolute_node_position(&merge_node_id, merge_position, network_path);
+		document.network_interface.shift_node(&merge_node_id, merge_position, network_path);
 
 		// Connect the old 'source' and 'target' inputs to the new Merge node
 		document
@@ -3292,13 +3564,13 @@ fn migrate_node(node_id: &NodeId, node: &DocumentNode, network_path: &[NodeId], 
 
 		// Insert and position nodes
 		document.network_interface.insert_node(count_id, count_template, network_path);
-		document.network_interface.shift_absolute_node_position(&count_id, morph_position + IVec2::new(-21, 2), network_path);
+		document.network_interface.shift_node(&count_id, morph_position + IVec2::new(-21, 2), network_path);
 
 		document.network_interface.insert_node(subtract_id, subtract_template, network_path);
-		document.network_interface.shift_absolute_node_position(&subtract_id, morph_position + IVec2::new(-14, 2), network_path);
+		document.network_interface.shift_node(&subtract_id, morph_position + IVec2::new(-14, 2), network_path);
 
 		document.network_interface.insert_node(divide_id, divide_template, network_path);
-		document.network_interface.shift_absolute_node_position(&divide_id, morph_position + IVec2::new(-7, 1), network_path);
+		document.network_interface.shift_node(&divide_id, morph_position + IVec2::new(-7, 1), network_path);
 
 		// Wire: content source → Count input 0
 		document.network_interface.set_input(&InputConnector::node_at_index(count_id, 0), old_inputs[0].clone(), network_path);
@@ -3382,7 +3654,7 @@ fn migrate_node(node_id: &NodeId, node: &DocumentNode, network_path: &[NodeId], 
 			// Position the Transform node to the right of the Arrow node
 			let arrow_position = document.network_interface.position(node_id, network_path).unwrap_or_default();
 			document.network_interface.insert_node(transform_id, transform_template, network_path);
-			document.network_interface.shift_absolute_node_position(&transform_id, arrow_position + IVec2::new(7, 0), network_path);
+			document.network_interface.shift_node(&transform_id, arrow_position + IVec2::new(7, 0), network_path);
 			document.network_interface.insert_node_between(&transform_id, &downstream_input, 0, network_path);
 		}
 	}
@@ -3443,7 +3715,7 @@ fn migrate_node(node_id: &NodeId, node: &DocumentNode, network_path: &[NodeId], 
 			// Position the Transform node to the right of the Line node
 			let line_position = document.network_interface.position(node_id, network_path).unwrap_or_default();
 			document.network_interface.insert_node(transform_id, transform_template, network_path);
-			document.network_interface.shift_absolute_node_position(&transform_id, line_position + IVec2::new(7, 0), network_path);
+			document.network_interface.shift_node(&transform_id, line_position + IVec2::new(7, 0), network_path);
 			document.network_interface.insert_node_between(&transform_id, &downstream_input, 0, network_path);
 		}
 	}
@@ -3860,6 +4132,25 @@ fn migrate_removed_catalog_definitions(node_id: &NodeId, node: &DocumentNode, ne
 	}
 
 	Some(())
+}
+
+/// Gives each subgraph made from the removed Custom Node definition, from the catalog or by merging selected nodes, no reference and no default name, like one made with the New Custom Node button.
+/// Instances can share a definitions table entry holding the reference, so all of them are found before any is changed.
+fn migrate_custom_node_subgraphs(document: &mut DocumentMessageHandler) {
+	let custom_node = Some(DefinitionIdentifier::Network("Custom Node".into()));
+	let subgraphs: Vec<(NodeId, Vec<NodeId>)> = document
+		.network_interface
+		.document_network()
+		.recursive_nodes()
+		.filter(|(node_id, _, path)| document.network_interface.reference(node_id, path) == custom_node)
+		.map(|(node_id, _, path)| (*node_id, path))
+		.collect();
+
+	for (node_id, network_path) in subgraphs {
+		reset_default_display_name(document, &node_id, &network_path, "Custom Node");
+		reset_default_display_name(document, &node_id, &network_path, "Untitled Node");
+		document.network_interface.set_reference(&node_id, &network_path, None);
+	}
 }
 
 /// Splits each removed Math f(…) node by the kind of string it held, into Math Aggregate or Math Formula.
@@ -4412,6 +4703,45 @@ mod tests {
 		let (opened, errors) = capture_logged_errors(|| load_legacy_document(serialized, &HashMapResourceStorage::new(), true));
 		opened.expect("the document should open");
 		assert!(errors.is_empty(), "opening the document logged errors: {errors:?}");
+	}
+
+	#[tokio::test]
+	async fn opening_custom_node_subgraphs_drops_their_reference_and_default_names() {
+		use crate::messages::portfolio::document::utility_types::network_interface::NodeTemplateImplementation;
+		use crate::messages::portfolio::document_storage_io::load_legacy_document;
+		use crate::test_utils::test_prelude::*;
+		use graph_craft::application_io::resource::HashMapResourceStorage;
+
+		let mut editor = EditorTestUtils::create();
+		editor.new_document().await;
+		let from_catalog = editor.create_empty_subgraph_at(0, 0).await;
+		let document = editor.active_document_mut();
+		let Some(DocumentNodeImplementation::Definition(shared)) = document.network_interface.implementation(&from_catalog, &[]).cloned() else {
+			panic!("the subgraph should name a definitions table entry")
+		};
+
+		// A second instance of the same table entry, named as Merge Selected Nodes named the subgraphs it made
+		let from_merging = NodeId::new();
+		let instance = NodeTemplate {
+			implementation: NodeTemplateImplementation::Definition(shared),
+			..Default::default()
+		};
+		document.network_interface.insert_node(from_merging, instance, &[]);
+		document.network_interface.set_reference(&from_catalog, &[], Some("Custom Node".into()));
+		document.network_interface.set_display_name(&from_catalog, "Custom Node".into(), &[]);
+		document.network_interface.set_display_name(&from_merging, "Untitled Node".into(), &[]);
+		let serialized = document.serialize_document();
+
+		let opened = load_legacy_document(serialized, &HashMapResourceStorage::new(), false).expect("the document should open");
+		let interface = &opened.network_interface;
+		for node_id in [from_catalog, from_merging] {
+			assert!(
+				matches!(interface.implementation(&node_id, &[]), Some(DocumentNodeImplementation::Definition(_))),
+				"the subgraph should still exist"
+			);
+			assert_eq!(interface.reference(&node_id, &[]), None);
+			assert_eq!(interface.display_name(&node_id, &[]), "Subgraph");
+		}
 	}
 
 	#[tokio::test]
@@ -5569,6 +5899,123 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn shadows_and_glows_from_before_their_blend_mode_open_blending_normally() {
+		use crate::messages::portfolio::document_storage_io::load_legacy_document;
+		use graph_craft::application_io::resource::HashMapResourceStorage;
+		use graphene_std::blending::BlendMode;
+		use graphene_std::blending_nodes::effects::{drop_shadow, inner_shadow, outer_glow};
+
+		let saved_nodes = [(drop_shadow::IDENTIFIER, 8), (inner_shadow::IDENTIFIER, 7), (outer_glow::IDENTIFIER, 7)];
+		let template = |identifier: &ProtoNodeIdentifier| {
+			let definition = resolve_document_node_type(&DefinitionIdentifier::ProtoNode(identifier.clone())).expect("the definition should exist");
+			definition.default_node_template()
+		};
+
+		// Each node as saved before the blend mode, with each number marked by its index so the shift shows
+		let mut document = DocumentMessageHandler::default();
+		for (index, (identifier, count)) in saved_nodes.iter().enumerate() {
+			let mut inputs = template(identifier).inputs;
+			// Outer Glow's grain inputs came later, ahead of its contour
+			if *identifier == outer_glow::IDENTIFIER {
+				inputs.drain(7..10);
+			}
+			inputs.remove(2);
+			inputs.truncate(*count);
+			for (input_index, input) in inputs.iter_mut().enumerate() {
+				if matches!(input.as_value(), Some(TaggedValue::Number(_))) {
+					*input = NodeInput::value(TaggedValue::Number(input_index as f64), false);
+				}
+			}
+
+			let node_template = NodeTemplate {
+				implementation: NodeTemplateImplementation::ProtoNode(identifier.clone()),
+				inputs,
+				..Default::default()
+			};
+			document.network_interface.insert_node(NodeId(index as u64 + 1), node_template, &[]);
+		}
+
+		let opened = load_legacy_document(document.serialize_document(), &HashMapResourceStorage::new(), false).expect("the document should open");
+
+		for (index, (identifier, count)) in saved_nodes.iter().enumerate() {
+			let node = opened.network_interface.document_node(&NodeId(index as u64 + 1), &[]).expect("the node should still exist");
+			let name = identifier.as_str();
+			assert_eq!(node.inputs.len(), template(identifier).inputs.len(), "{name} should take the current shape");
+			assert_eq!(node.inputs[2], NodeInput::value(TaggedValue::BlendMode(BlendMode::Normal), false), "{name} should blend normally");
+			// Outer Glow's contour, its last saved input, moves past its grain to the end
+			let shifted = if *identifier == outer_glow::IDENTIFIER { *count } else { count + 1 };
+			for (input_index, input) in node.inputs.iter().enumerate().take(shifted).skip(3) {
+				if let Some(TaggedValue::Number(number)) = input.as_value() {
+					assert_eq!(*number, (input_index - 1) as f64, "{name} should move its input {} past the blend mode", input_index - 1);
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn outer_glows_from_before_their_grain_open_smooth() {
+		use crate::messages::portfolio::document_storage_io::load_legacy_document;
+		use graph_craft::application_io::resource::HashMapResourceStorage;
+		use graphene_std::blending_nodes::effects::outer_glow;
+
+		let definition = resolve_document_node_type(&DefinitionIdentifier::ProtoNode(outer_glow::IDENTIFIER)).expect("the Outer Glow definition should exist");
+		let template = definition.default_node_template();
+
+		// One saved before its blend mode and one saved after it, but before its grain
+		let mut document = DocumentMessageHandler::default();
+		for (index, before_blend_mode) in [true, false].into_iter().enumerate() {
+			let mut inputs = template.inputs.clone();
+			inputs.drain(7..10);
+			if before_blend_mode {
+				inputs.remove(2);
+			}
+
+			let node_template = NodeTemplate {
+				implementation: NodeTemplateImplementation::ProtoNode(outer_glow::IDENTIFIER),
+				inputs,
+				..Default::default()
+			};
+			document.network_interface.insert_node(NodeId(index as u64 + 1), node_template, &[]);
+		}
+
+		let opened = load_legacy_document(document.serialize_document(), &HashMapResourceStorage::new(), false).expect("the document should open");
+
+		let smooth = [TaggedValue::Number(0.), TaggedValue::Number(0.), TaggedValue::Integer(0)].map(|value| NodeInput::value(value, false));
+		for index in 0..2 {
+			let node = opened.network_interface.document_node(&NodeId(index + 1), &[]).expect("the node should still exist");
+			assert_eq!(node.inputs.len(), 11);
+			assert_eq!(node.inputs[7..10], smooth, "the glow should open without grain");
+		}
+	}
+
+	#[test]
+	fn make_opaques_from_before_their_strength_open_fully_opaque() {
+		use crate::messages::portfolio::document_storage_io::load_legacy_document;
+		use graph_craft::application_io::resource::HashMapResourceStorage;
+		use graphene_std::raster_nodes::adjustments::make_opaque;
+
+		let definition = resolve_document_node_type(&DefinitionIdentifier::ProtoNode(make_opaque::IDENTIFIER)).expect("the Make Opaque definition should exist");
+		let mut inputs = definition.default_node_template().inputs;
+		inputs.truncate(1);
+		let content = inputs.clone();
+
+		// Saved with its content alone, before its strength
+		let mut document = DocumentMessageHandler::default();
+		let node_template = NodeTemplate {
+			implementation: NodeTemplateImplementation::ProtoNode(make_opaque::IDENTIFIER),
+			inputs,
+			..Default::default()
+		};
+		document.network_interface.insert_node(NodeId(1), node_template, &[]);
+
+		let opened = load_legacy_document(document.serialize_document(), &HashMapResourceStorage::new(), false).expect("the document should open");
+
+		let node = opened.network_interface.document_node(&NodeId(1), &[]).expect("the node should still exist");
+		assert_eq!(node.inputs[..1], content, "Make Opaque should keep its content");
+		assert_eq!(node.inputs[1..], [NodeInput::value(TaggedValue::Number(100.), false)], "Make Opaque should open at full strength");
+	}
+
 	// Serialize, Sample Image, and Empty Image nodes open as As String, Passthrough, and Image nodes, keeping their wires and Serialize's stored text
 	#[test]
 	fn removed_nodes_open_as_their_stand_ins() {
@@ -6062,6 +6509,219 @@ mod tests {
 		for bias in [-2000., 2000.] {
 			let converted = vary_scales_bias_from_copy_to_points(bias);
 			assert!(converted > 0. && converted < 1., "bias {bias} became {converted}");
+		}
+	}
+
+	// Noise Pattern and Mandelbrot once drew a square of their patterns, which now fill the plane, so the square becomes a rectangle filled with the pattern
+	#[tokio::test]
+	async fn clipped_patterns_become_rectangles_filled_with_them() {
+		use crate::messages::portfolio::document_storage_io::load_legacy_document;
+		use crate::test_utils::test_prelude::*;
+		use graph_craft::application_io::resource::HashMapResourceStorage;
+
+		let proto = |identifier| DefinitionIdentifier::ProtoNode(identifier);
+		let mut editor = EditorTestUtils::create();
+		editor.new_document().await;
+		let noise = editor.create_node_by_name(proto(graphene_std::raster_nodes::std_nodes::noise_pattern::IDENTIFIER)).await;
+		let mandelbrot = editor.create_node_by_name(proto(graphene_std::raster_nodes::std_nodes::mandelbrot::IDENTIFIER)).await;
+		let noise_reader = editor.create_node_by_name(proto(graphene_std::transform_nodes::transform::IDENTIFIER)).await;
+		let mandelbrot_reader = editor.create_node_by_name(proto(graphene_std::transform_nodes::transform::IDENTIFIER)).await;
+
+		let document = editor.active_document_mut();
+		for (reader, pattern) in [(noise_reader, noise), (mandelbrot_reader, mandelbrot)] {
+			document.network_interface.set_input(&InputConnector::node_at_index(reader, 0), NodeInput::node(pattern, 0), &[]);
+		}
+
+		// Save them as an older editor did, the Noise Pattern with its Clip toggle on and the Mandelbrot without a primary input
+		let mut noise_inputs = document.network_interface.document_node(&noise, &[]).unwrap().inputs.clone();
+		noise_inputs.insert(1, NodeInput::value(TaggedValue::Bool(true), false));
+		noise_inputs[2] = NodeInput::value(TaggedValue::Integer(7), false);
+		for (node_id, inputs) in [(noise, noise_inputs), (mandelbrot, Vec::new())] {
+			let mut legacy = NodeTemplate { inputs, ..Default::default() };
+			legacy.normalize_input_metadata();
+			document.network_interface.replace_inputs(&node_id, &[], &mut legacy);
+		}
+		let serialized = document.serialize_document();
+
+		let opened = load_legacy_document(serialized, &HashMapResourceStorage::new(), false).expect("the document should open");
+		let interface = &opened.network_interface;
+		let input = |node_id: NodeId, index: usize| interface.document_node(&node_id, &[]).and_then(|node| node.inputs.get(index)).cloned();
+		let upstream = |node_id: NodeId, index: usize| input(node_id, index).and_then(|input| input.as_node());
+		let value = |node_id: NodeId, index: usize| input(node_id, index).and_then(|input| input.as_value().cloned());
+
+		// Each reader now reads a rectangle of the square's size, moved onto the square, filled with the pattern moved back by the same amount
+		for (reader, pattern, size) in [(noise_reader, noise, 100.), (mandelbrot_reader, mandelbrot, 1.)] {
+			let placement = upstream(reader, 0).expect("the reader should read the placement transform");
+			assert_eq!(value(placement, 1), Some(TaggedValue::DVec2(DVec2::splat(size / 2.))));
+
+			let fill = upstream(placement, 0).expect("the placement should move the filled rectangle");
+			let rectangle = upstream(fill, 0).expect("the fill should paint a rectangle");
+			assert_eq!((value(rectangle, 1), value(rectangle, 2)), (Some(TaggedValue::Number(size)), Some(TaggedValue::Number(size))));
+
+			let paint = upstream(fill, 1).expect("the fill should paint with the moved pattern");
+			assert_eq!(value(paint, 1), Some(TaggedValue::DVec2(DVec2::splat(-size / 2.))));
+
+			// The Mandelbrot is also moved back to where its old unit square put the complex plane's origin
+			let mut read = upstream(paint, 0).expect("the paint should read the pattern");
+			if pattern == mandelbrot {
+				assert_eq!(value(read, 1), Some(TaggedValue::DVec2(DVec2::new(2. / 3., 0.5))));
+				read = upstream(read, 0).expect("the origin transform should read the pattern");
+			}
+			if pattern == noise {
+				read = upstream(read, 0).expect("the Gamma Correction should read the pattern");
+			}
+			assert_eq!(read, pattern);
+		}
+
+		// Noise settings shift past the removed Clip toggle, and Mandelbrot gains its primary input and settings, its scale a third of a unit like its old unit square's
+		assert_eq!(interface.document_node(&noise, &[]).unwrap().inputs.len(), 15);
+		assert_eq!(value(noise, 1), Some(TaggedValue::Integer(7)));
+		assert_eq!(interface.document_node(&mandelbrot, &[]).unwrap().inputs.len(), 11);
+		assert_eq!(
+			value(mandelbrot, graphene_std::raster_nodes::std_nodes::mandelbrot::ScaleInput::INDEX),
+			Some(TaggedValue::Number(1. / 3.))
+		);
+	}
+
+	// Noise Pattern once wrote its value as linear light, so whatever read an old one reads it through a Gamma Correction giving back about the old gray
+	#[tokio::test]
+	async fn old_noise_patterns_are_read_through_a_gamma_correction() {
+		use crate::messages::portfolio::document_storage_io::load_legacy_document;
+		use crate::test_utils::test_prelude::*;
+		use graph_craft::application_io::resource::HashMapResourceStorage;
+		use graphene_std::raster_nodes::adjustments::gamma_correction;
+		use graphene_std::raster_nodes::std_nodes::noise_pattern;
+		use graphene_std::transform_nodes::transform;
+
+		let proto = |identifier| DefinitionIdentifier::ProtoNode(identifier);
+		let mut editor = EditorTestUtils::create();
+		editor.new_document().await;
+
+		// Old patterns read by two nodes and the export, in a layer's chain, disabled, and unread, plus a current one in the new look
+		let read_thrice = editor.create_node_by_name_at(proto(noise_pattern::IDENTIFIER), 0, 0).await;
+		let readers = [
+			editor.create_node_by_name_at(proto(transform::IDENTIFIER), 10, 0).await,
+			editor.create_node_by_name_at(proto(transform::IDENTIFIER), 10, 5).await,
+		];
+		let chained = editor.create_node_by_name_at(proto(noise_pattern::IDENTIFIER), 15, 20).await;
+		let layer = editor.create_node_by_name_at(DefinitionIdentifier::Network("Merge".into()), 20, 20).await;
+		let disabled = editor.create_node_by_name_at(proto(noise_pattern::IDENTIFIER), 0, 30).await;
+		let disabled_reader = editor.create_node_by_name_at(proto(transform::IDENTIFIER), 10, 30).await;
+		let disabled_primary = editor.create_node_by_name_at(proto(transform::IDENTIFIER), -10, 30).await;
+		let unread = editor.create_node_by_name_at(proto(noise_pattern::IDENTIFIER), 0, 40).await;
+		let unread_clipped = editor.create_node_by_name_at(proto(noise_pattern::IDENTIFIER), 0, 45).await;
+		let current = editor.create_node_by_name_at(proto(noise_pattern::IDENTIFIER), 0, 50).await;
+		let current_reader = editor.create_node_by_name_at(proto(transform::IDENTIFIER), 10, 50).await;
+
+		let interface = &mut editor.active_document_mut().network_interface;
+		for reader in readers {
+			interface.set_input(&InputConnector::node_at_index(reader, 0), NodeInput::node(read_thrice, 0), &[]);
+		}
+		interface.create_wire(&OutputConnector::primary_output(read_thrice), &InputConnector::Export(0), &[]);
+		interface.set_to_node_or_layer(&layer, &[], true);
+		interface.create_wire(&OutputConnector::primary_output(chained), &InputConnector::layer_secondary_input(layer), &[]);
+		interface.set_input(&InputConnector::node_at_index(disabled_reader, 0), NodeInput::node(disabled, 0), &[]);
+		interface.set_input(&InputConnector::node_at_index(disabled, 0), NodeInput::node(disabled_primary, 0), &[]);
+		interface.set_visibility(&disabled, &[], false);
+		interface.set_input(&InputConnector::node_at_index(current_reader, 0), NodeInput::node(current, 0), &[]);
+		assert!(interface.is_chain(&chained, &[]), "the pattern should be in the layer's chain: fixture is wrong");
+
+		// A pattern exported from a subgraph
+		let subgraph = editor.create_empty_subgraph_at(0, 60).await;
+		editor.enter_editable_network(subgraph).await;
+		editor.handle_message(NodeGraphMessage::AddPrimaryExport).await;
+		let nested = editor.create_node_by_name_at(proto(noise_pattern::IDENTIFIER), 10, 0).await;
+		editor
+			.handle_message(NodeGraphMessage::CreateWire {
+				output_connector: OutputConnector::primary_output(nested),
+				input_connector: InputConnector::Export(0),
+			})
+			.await;
+
+		// Save the old patterns as an older editor did, with their Clip toggle off except on one of the unread ones
+		let document = editor.active_document_mut();
+		let old_patterns = [
+			(read_thrice, vec![], false),
+			(chained, vec![], false),
+			(disabled, vec![], false),
+			(unread, vec![], false),
+			(unread_clipped, vec![], true),
+			(nested, vec![subgraph], false),
+		];
+		for (node_id, network_path, clip) in old_patterns {
+			let mut inputs = document.network_interface.document_node(&node_id, &network_path).unwrap().inputs.clone();
+			inputs.insert(1, NodeInput::value(TaggedValue::Bool(clip), false));
+			let mut legacy = NodeTemplate { inputs, ..Default::default() };
+			legacy.normalize_input_metadata();
+			document.network_interface.replace_inputs(&node_id, &network_path, &mut legacy);
+		}
+		let serialized = document.serialize_document();
+
+		let opened = load_legacy_document(serialized, &HashMapResourceStorage::new(), false).expect("the document should open");
+		let interface = &opened.network_interface;
+		let upstream = |connector: InputConnector, network_path: &[NodeId]| interface.upstream_output_connector(&connector, network_path).and_then(|output| output.node_id());
+
+		// The Gamma Correction a reader of `pattern` reads instead, at the default gamma and reading the pattern
+		let gamma_correction_between = |pattern: NodeId, reader: InputConnector, network_path: &[NodeId]| {
+			let inserted = upstream(reader, network_path).expect("the reader should read a node");
+			assert_eq!(interface.reference(&inserted, network_path), Some(proto(gamma_correction::IDENTIFIER)));
+
+			let node = interface.document_node(&inserted, network_path).unwrap();
+			assert_eq!(node.input_value(gamma_correction::GammaInput), Some(&TaggedValue::Number(2.2)));
+			assert_eq!(node.input_value(gamma_correction::InverseInput), Some(&TaggedValue::Bool(false)));
+			assert_eq!(upstream(InputConnector::node_at_index(inserted, 0), network_path), Some(pattern));
+			inserted
+		};
+
+		// Every reader of the pattern read three times shares one Gamma Correction, which takes the pattern's place with the pattern before it
+		let shared = gamma_correction_between(read_thrice, InputConnector::Export(0), &[]);
+		for reader in readers {
+			assert_eq!(upstream(InputConnector::node_at_index(reader, 0), &[]), Some(shared));
+		}
+		let position = |node_id: NodeId| interface.position(&node_id, &[]).expect("the node should have a position");
+		assert_eq!(position(read_thrice) + IVec2::new(7, 0), position(shared));
+
+		let in_chain = gamma_correction_between(chained, InputConnector::layer_secondary_input(layer), &[]);
+		assert!(interface.is_chain(&in_chain, &[]) && interface.is_chain(&chained, &[]), "the layer's chain should hold both");
+
+		// Only a disabled pattern's Gamma Correction is disabled too, and the pattern keeps the primary input it passes through
+		let behind_disabled = gamma_correction_between(disabled, InputConnector::node_at_index(disabled_reader, 0), &[]);
+		assert!(!interface.is_visible(&behind_disabled, &[]) && interface.is_visible(&shared, &[]));
+		assert_eq!(upstream(InputConnector::node_at_index(disabled, 0), &[]), Some(disabled_primary));
+
+		gamma_correction_between(nested, InputConnector::Export(0), &[subgraph]);
+		assert_eq!(upstream(InputConnector::node_at_index(current_reader, 0), &[]), Some(current));
+
+		// Unread patterns gain nothing reading them, clipped or not
+		let read = |pattern: NodeId| interface.document_network().nodes.values().any(|node| node.inputs.iter().any(|input| input.as_node() == Some(pattern)));
+		assert!(!read(unread) && !read(unread_clipped));
+
+		// Reopening the upgraded document, as restoring an autosave does, inserts no more
+		let gamma_corrections = |document: &DocumentMessageHandler| {
+			let implementation = DocumentNodeImplementation::ProtoNode(gamma_correction::IDENTIFIER);
+			let nodes = document.network_interface.document_network().recursive_nodes();
+			nodes.filter(|(_, node, _)| node.implementation == implementation).count()
+		};
+		assert_eq!(gamma_corrections(&opened), 4);
+		let reopened = load_legacy_document(opened.serialize_document(), &HashMapResourceStorage::new(), false).expect("the upgraded document should open");
+		assert_eq!(gamma_corrections(&reopened), 4);
+	}
+
+	// The demo draws its patterns through layers and adjustments, which must all take the generators the patterns now are
+	#[tokio::test]
+	async fn marbled_mandelbrot_renders_after_migration() {
+		use crate::messages::portfolio::ingest::utility_types::{DataTransferItem, IngestAction};
+		use crate::messages::prelude::IngestMessage;
+		use crate::test_utils::test_prelude::*;
+
+		let mut editor = EditorTestUtils::create();
+		let data = std::fs::read("../demo-artwork/marbled-mandelbrot.graphite").unwrap();
+		editor.dispatch(IngestMessage::Ingest {
+			content: DataTransferItem::from_file("marbled-mandelbrot.graphite".into(), None, data).into(),
+			action: IngestAction::Open,
+		});
+		if let Err(error) = editor.eval_graph_until_finished().await {
+			panic!("The migrated demo failed to render: {error}");
 		}
 	}
 }

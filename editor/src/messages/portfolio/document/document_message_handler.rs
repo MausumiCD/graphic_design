@@ -26,6 +26,7 @@ use crate::messages::portfolio::document::utility_types::document_metadata::{Doc
 use crate::messages::portfolio::document::utility_types::misc::{AlignAggregate, AlignAxis, FlipAxis, PTZ};
 use crate::messages::portfolio::document::utility_types::network_interface::{ChainInsertionPoint, ChainNodeCopy, FlowType, InputConnector, NodeTemplate, OutputConnector, ReconcileError, Reconciled};
 use crate::messages::portfolio::history::utility_types::LineChange;
+use crate::messages::portfolio::history::{Place, place};
 use crate::messages::portfolio::utility_types::PanelType;
 use crate::messages::prelude::*;
 use crate::messages::tool::common_functionality::edit_target::EditTarget;
@@ -174,9 +175,12 @@ pub struct DocumentMessageHandler {
 	/// Path to network that is currently selected. Updated based on the most recently clicked panel.
 	#[serde(skip)]
 	selection_network_path: Vec<NodeId>,
-	/// Undo/redo state: the legacy snapshot stacks plus the `Gdd` working-copy cursor.
+	/// Undo/redo state over the `Gdd` working copy.
 	#[serde(skip)]
 	history: DocumentHistory,
+	/// A past step shown in place of the current state, which it keeps to return to.
+	#[serde(skip)]
+	history_preview: Option<HistoryPreview>,
 	/// The document's container in the document store. `None` for a document created this session until its store entry opens.
 	#[serde(skip)]
 	#[derivative(Debug = "ignore")]
@@ -206,6 +210,12 @@ pub struct DocumentMessageHandler {
 	/// Whether or not the editor has executed the network to render the document yet. If this is opened as an inactive tab, it won't be loaded initially because the active tab is prioritized.
 	#[serde(skip)]
 	pub is_loaded: bool,
+}
+
+#[derive(Clone, Debug)]
+struct HistoryPreview {
+	rev: Rev,
+	current: NodeNetworkInterface,
 }
 
 impl Default for DocumentMessageHandler {
@@ -247,6 +257,7 @@ impl Default for DocumentMessageHandler {
 			breadcrumb_network_path: Vec::new(),
 			selection_network_path: Vec::new(),
 			history: DocumentHistory::default(),
+			history_preview: None,
 			container: None,
 			pending_remote: Default::default(),
 			saved_hash: None,
@@ -300,8 +311,15 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 				let visibility_settings = self.overlays_visibility_settings;
 
 				// Send the overlays message to the overlays message handler
-				self.overlays_message_handler
-					.process_message(message, responses, OverlaysMessageContext { visibility_settings, viewport });
+				self.overlays_message_handler.process_message(
+					message,
+					responses,
+					OverlaysMessageContext {
+						visibility_settings,
+						viewport,
+						graph_open: self.graph_view_overlay_open,
+					},
+				);
 			}
 			DocumentMessage::Inspector(message) => {
 				let context = InspectorMessageContext {
@@ -438,6 +456,11 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 				});
 			}
 			DocumentMessage::CreateEmptyFolder => {
+				if !self.selection_network_path.is_empty() {
+					log::error!("Creating an empty folder is only supported for the Document Network");
+					return;
+				}
+
 				let selected_nodes = self.network_interface.selected_nodes();
 				let id = NodeId::new();
 
@@ -486,8 +509,12 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 				self.resolve_unresolved_resources(document_id, responses);
 			}
 			DocumentMessage::ChangeHistoryLine { rev, change } => {
-				self.change_history_line(document_id, rev, change, &resource_storage.resources_mut(), responses);
+				self.change_history_line(document_id, rev, change, viewport, &resource_storage.resources_mut(), responses);
 				self.resolve_unresolved_resources(document_id, responses);
+			}
+			DocumentMessage::PreviewHistoryStep { rev: Some(rev) } => self.preview_history_step(rev, viewport, &resource_storage.resources_mut(), responses),
+			DocumentMessage::PreviewHistoryStep { rev: None } => {
+				self.end_history_preview(viewport, responses);
 			}
 			DocumentMessage::NameInteraction { action } => {
 				if let Some(storage) = self.history.storage_mut() {
@@ -677,6 +704,7 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 				if self.node_graph_handler.drag_start.is_some() {
 					responses.add(DocumentMessage::AbortTransaction);
 					self.node_graph_handler.drag_start = None;
+					self.network_interface.cancel_drag(&self.selection_network_path);
 					self.node_graph_handler.select_if_not_dragged = None;
 					self.node_graph_handler.nodes_added_in_drag = false;
 					self.node_graph_handler.stop_gliding(&self.network_interface, responses);
@@ -1150,7 +1178,7 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 				responses.add(ToolMessage::ActivateTool { tool_type: ToolType::Select });
 			}
 			DocumentMessage::Redo => {
-				if self.network_interface.transaction_status() != TransactionStatus::Finished {
+				if self.network_interface.transaction_status() != TransactionStatus::Finished || self.end_history_preview(viewport, responses).is_some() {
 					return;
 				}
 				responses.add(SelectToolMessage::Abort);
@@ -1275,6 +1303,7 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 				});
 			}
 			DocumentMessage::SaveDocument | DocumentMessage::SaveDocumentAs => {
+				self.end_history_preview(viewport, responses);
 				responses.add(PortfolioMessage::AutoSaveActiveDocument);
 
 				let include_history = preferences.save_with_history;
@@ -1705,6 +1734,7 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 			}
 			// Note: A transaction should never be started in a scope that mutates the network interface, since it will only be run after that scope ends.
 			DocumentMessage::StartTransaction => {
+				self.continue_from_history_preview(document_id, viewport, &resource_storage.resources_mut(), responses);
 				self.stage_edits_outside_transaction(&resource_storage.resources_mut());
 				self.end_storage_interaction();
 
@@ -1931,16 +1961,23 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 					.collect();
 				self.network_interface.update_appearance_attributes(layer_appearance_attributes);
 			}
-			DocumentMessage::UpdateEffectsReach { effects_reach } => {
+			DocumentMessage::UpdateEffectsReach { effects_reach, effects_frames } => {
+				let is_document_layer = |node_id: &NodeId| self.network_interface.document_network().nodes.contains_key(node_id) && self.network_interface.is_layer(node_id, &[]);
+
 				let layer_effects_reach = effects_reach
 					.into_iter()
-					.filter(|(node_id, _)| self.network_interface.document_network().nodes.contains_key(node_id) && self.network_interface.is_layer(node_id, &[]))
+					.filter(|(node_id, _)| is_document_layer(node_id))
 					.map(|(node_id, reach)| (LayerNodeIdentifier::new(node_id, &self.network_interface), reach))
 					.collect();
-				self.network_interface.update_effects_reach(layer_effects_reach);
+				let layer_effects_frames = effects_frames
+					.into_iter()
+					.filter(|(node_id, _)| is_document_layer(node_id))
+					.map(|(node_id, frames)| (LayerNodeIdentifier::new(node_id, &self.network_interface), frames))
+					.collect();
+				self.network_interface.update_effects_reach(layer_effects_reach, layer_effects_frames);
 			}
 			DocumentMessage::Undo => {
-				if self.network_interface.transaction_status() != TransactionStatus::Finished {
+				if self.network_interface.transaction_status() != TransactionStatus::Finished || self.end_history_preview(viewport, responses).is_some() {
 					return;
 				}
 
@@ -2142,15 +2179,14 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 				} else {
 					self.network_interface.document_bounds_document_space(true)
 				};
-				if let Some(bounds) = bounds {
-					if self.document_ptz.flip {
-						responses.add(NavigationMessage::CanvasFlip);
-					}
-					responses.add(NavigationMessage::CanvasTiltSet { angle_radians: 0. });
-					responses.add(NavigationMessage::FitViewportToBounds { bounds, prevent_zoom_past_100: true });
-				} else {
-					warn!("Cannot zoom due to no bounds")
+				// With nothing to frame, like a generator's pattern filling the plane, a tiny area at the origin is framed, which centers the origin at 100%
+				let bounds = bounds.unwrap_or([DVec2::splat(-1.), DVec2::splat(1.)]);
+
+				if self.document_ptz.flip {
+					responses.add(NavigationMessage::CanvasFlip);
 				}
+				responses.add(NavigationMessage::CanvasTiltSet { angle_radians: 0. });
+				responses.add(NavigationMessage::FitViewportToBounds { bounds, prevent_zoom_past_100: true });
 			}
 			DocumentMessage::Noop => (),
 		}
@@ -2177,6 +2213,10 @@ impl MessageHandler<DocumentMessage, DocumentMessageContext<'_>> for DocumentMes
 			ZoomCanvasTo200Percent,
 			ZoomCanvasToFitAll,
 		);
+
+		if self.history_preview.is_some() {
+			common.extend(actions!(DocumentMessageDiscriminant::PreviewHistoryStep));
+		}
 
 		// Additional actions available on desktop
 		#[cfg(not(target_family = "wasm"))]
@@ -2619,6 +2659,9 @@ impl DocumentMessageHandler {
 
 	/// Updates the interface with peer changes, in place unless a rebuild is needed. Returns false and keeps what it can't apply.
 	pub(crate) fn apply_remote_changes(&mut self, responses: &mut VecDeque<Message>) -> bool {
+		if self.history_preview.is_some() {
+			return false;
+		}
 		let changes = std::mem::take(&mut self.pending_remote);
 		if changes.is_empty() {
 			return true;
@@ -2659,11 +2702,8 @@ impl DocumentMessageHandler {
 
 	fn finish_remote_reconcile(&mut self, reconciled: Reconciled, resources_changed: bool, open_network_transform: Option<DAffine2>, responses: &mut VecDeque<Message>) {
 		for path in self.network_interface.paths_reaching(&reconciled.networks) {
-			self.network_interface.unload_stack_dependents(&path);
 			self.network_interface.unload_import_export_ports(&path);
-			self.network_interface.unload_all_nodes_bounding_box(&path);
 			self.network_interface.unload_outward_wires(&path);
-			self.network_interface.unload_all_nodes_click_targets(&path);
 		}
 		self.network_interface.load_structure();
 
@@ -3087,12 +3127,87 @@ impl DocumentMessageHandler {
 	}
 
 	/// Makes a History panel change in storage and drops the steps redo could bring back, which are off the head's line.
-	fn change_history_line(&mut self, document_id: DocumentId, rev: Rev, change: LineChange, byte_store: &dyn ResourceStorage, responses: &mut VecDeque<Message>) {
+	fn change_history_line(&mut self, document_id: DocumentId, rev: Rev, change: LineChange, viewport: &ViewportMessageHandler, byte_store: &dyn ResourceStorage, responses: &mut VecDeque<Message>) {
 		if self.network_interface.transaction_status() != TransactionStatus::Finished {
 			return;
 		}
+		self.end_history_preview(viewport, responses);
 		self.node_graph_handler.stop_gliding(&self.network_interface, responses);
 		responses.add(EventMessage::ToolAbort);
+		self.apply_history_line_change(document_id, rev, change, byte_store, responses);
+	}
+
+	/// Shows the document as it was once `rev` was done, in place of the current state until the preview ends.
+	fn preview_history_step(&mut self, rev: Rev, viewport: &ViewportMessageHandler, byte_store: &dyn ResourceStorage, responses: &mut VecDeque<Message>) {
+		if self.network_interface.transaction_status() != TransactionStatus::Finished {
+			return;
+		}
+		if self.history_preview.is_none() {
+			self.stage_edits_outside_transaction(byte_store);
+		}
+		let Some(past) = self.history.interface_at(rev) else { return };
+
+		self.node_graph_handler.stop_gliding(&self.network_interface, responses);
+		responses.add(EventMessage::ToolAbort);
+		let replaced = self.install_history_snapshot(past, viewport);
+		let current = self.history_preview.take().map_or(replaced, |preview| preview.current);
+		self.history_preview = Some(HistoryPreview { rev, current });
+		self.show_installed_interface(responses);
+	}
+
+	/// Returns from a preview to the current state, and gives the step it showed.
+	fn end_history_preview(&mut self, viewport: &ViewportMessageHandler, responses: &mut VecDeque<Message>) -> Option<Rev> {
+		let preview = self.history_preview.take()?;
+		self.install_history_snapshot(preview.current, viewport);
+		self.show_installed_interface(responses);
+		self.apply_remote_changes(responses);
+		Some(preview.rev)
+	}
+
+	/// The step shown in place of the current state.
+	pub fn previewed_history_step(&self) -> Option<Rev> {
+		self.history_preview.as_ref().map(|preview| preview.rev)
+	}
+
+	/// Runs `action` with the current state installed in place of a previewed step.
+	pub fn with_current_state<T>(&mut self, action: impl FnOnce(&mut Self) -> T) -> T {
+		let Some(mut preview) = self.history_preview.take() else { return action(self) };
+
+		std::mem::swap(&mut self.network_interface, &mut preview.current);
+		let result = action(self);
+		std::mem::swap(&mut self.network_interface, &mut preview.current);
+
+		self.history_preview = Some(preview);
+		result
+	}
+
+	/// An edit while previewing continues from the previewed step, leaving the steps after it as a branch. In a session
+	/// it applies to the current state instead, since moving the head would move everyone's document.
+	fn continue_from_history_preview(&mut self, document_id: DocumentId, viewport: &ViewportMessageHandler, byte_store: &dyn ResourceStorage, responses: &mut VecDeque<Message>) {
+		let Some(rev) = self.end_history_preview(viewport, responses) else { return };
+		if self.is_in_session() {
+			return;
+		}
+
+		let place = self.storage().and_then(|gdd| place(gdd.session(), rev));
+		match place {
+			Some(Place::Undone(steps)) => (0..steps).for_each(|_| self.redo_with_history(document_id, responses)),
+			Some(Place::Line(0)) => {}
+			Some(Place::Line(_)) | None => self.apply_history_line_change(document_id, rev, LineChange::MoveHead, byte_store, responses),
+		}
+	}
+
+	fn show_installed_interface(&self, responses: &mut VecDeque<Message>) {
+		responses.add(NodeGraphMessage::SelectedNodesUpdated);
+		responses.add(NodeGraphMessage::ForceRunDocumentGraph);
+		responses.add(NodeGraphMessage::UnloadWires);
+		responses.add(NodeGraphMessage::SendWires);
+		responses.add(DocumentMessage::DocumentStructureChanged);
+		responses.add(OverlaysMessage::Draw);
+		responses.add(EventMessage::SelectionChanged);
+	}
+
+	fn apply_history_line_change(&mut self, document_id: DocumentId, rev: Rev, change: LineChange, byte_store: &dyn ResourceStorage, responses: &mut VecDeque<Message>) {
 		self.stage_edits_outside_transaction(byte_store);
 		self.history.retire_storage_interaction();
 		let stored_name = self.stored_name().map(str::to_string);
@@ -3104,6 +3219,20 @@ impl DocumentMessageHandler {
 		responses.add(PortfolioMessage::AutoSaveDocument { document_id });
 		responses.add(OverlaysMessage::Draw);
 		responses.add(EventMessage::SelectionChanged);
+	}
+
+	/// Swaps in `snapshot`, keeping the current view, and returns the interface it replaced.
+	fn install_history_snapshot(&mut self, mut snapshot: NodeNetworkInterface, viewport: &ViewportMessageHandler) -> NodeNetworkInterface {
+		snapshot.copy_all_navigation_metadata(&self.network_interface);
+		std::mem::swap(&mut snapshot.resolved_types, &mut self.network_interface.resolved_types);
+
+		let transform = self.navigation_handler.calculate_offset_transform(viewport.center_in_viewport_space().into(), &self.document_ptz);
+		snapshot.set_document_to_viewport_transform(transform);
+
+		// Updating the selected nodes needs the structure's metadata
+		snapshot.load_structure();
+
+		std::mem::replace(&mut self.network_interface, snapshot)
 	}
 
 	/// Reconciles the interface with storage. The tab takes the stored name only if it changed from `name_before`.
@@ -4018,7 +4147,7 @@ impl DocumentMessageHandler {
 			})
 			.unwrap_or((None, None, None));
 
-		let blend_mode_menu_entries = BlendMode::list_svg_subset()
+		let blend_mode_menu_entries = BlendMode::list()
 			.iter()
 			.map(|modes| {
 				modes
@@ -4035,7 +4164,7 @@ impl DocumentMessageHandler {
 
 		let widgets = vec![
 			DropdownInput::new(blend_mode_menu_entries)
-				.selected_index(blend_mode.and_then(|blend_mode| blend_mode.index_in_list_svg_subset()).map(|index| index as u32))
+				.selected_index(blend_mode.and_then(|blend_mode| blend_mode.index_in_list()).map(|index| index as u32))
 				.disabled(disabled)
 				.draw_icon(false)
 				.sizing(WidgetSizing::default().grow(false))
@@ -4619,8 +4748,8 @@ pub fn navigation_controls(ptz: &PTZ, navigation_handler: &NavigationMessageHand
 	vec![
 		NumberInput::new(Some(navigation_handler.snapped_zoom(ptz.zoom()) * 100.))
 			.unit("%")
-			.min(0.000001)
-			.max(1000000.)
+			.min(crate::consts::VIEWPORT_ZOOM_SCALE_MIN * 100.)
+			.max(crate::consts::VIEWPORT_ZOOM_SCALE_MAX * 100.)
 			.tooltip_label(if node_graph { "Node Graph Zoom" } else { "Canvas Zoom" })
 			.sizing(WidgetSizing::default().min_width(80))
 			.on_update(|number_input: &NumberInput| {
@@ -4686,6 +4815,69 @@ mod document_message_handler_tests {
 	use crate::messages::frontend::utility_types::RenderStatus;
 	use crate::messages::portfolio::document::utility_types::misc::GridType;
 	use crate::test_utils::test_prelude::*;
+
+	#[tokio::test]
+	async fn zooming_to_fit_nothing_centers_the_origin_at_100_percent() {
+		let mut editor = EditorTestUtils::create();
+		editor.new_document().await;
+		editor.set_viewport_size(DVec2::ZERO, DVec2::new(800., 600.)).await;
+
+		// Zoomed, panned, and tilted away in a document with nothing to frame
+		editor.handle_message(NavigationMessage::CanvasZoomSet { zoom_factor: 7. }).await;
+		editor.handle_message(NavigationMessage::CanvasPan { delta: DVec2::new(300., -200.) }).await;
+		editor.handle_message(NavigationMessage::CanvasTiltSet { angle_radians: 0.5 }).await;
+
+		editor.handle_message(DocumentMessage::ZoomCanvasToFitAll).await;
+
+		let ptz = editor.active_document().document_ptz;
+		assert_eq!(ptz.zoom(), 1.);
+		assert_eq!(ptz.tilt(), 0.);
+		assert!(ptz.pan.length() < 1e-9, "the view is panned by {}", ptz.pan);
+	}
+
+	#[tokio::test]
+	async fn zooming_to_100_percent_reaches_it_with_only_a_tiny_shape_in_the_document() {
+		let mut editor = EditorTestUtils::create();
+		editor.new_document().await;
+		editor.set_viewport_size(DVec2::ZERO, DVec2::new(800., 600.)).await;
+
+		// A shape about a millionth of a unit across, drawn while zoomed far in
+		editor.handle_message(NavigationMessage::CanvasZoomSet { zoom_factor: 10_000_000. }).await;
+		editor.draw_ellipse(100., 100., 110., 110.).await;
+		assert!(editor.active_document().network_interface.document_bounds_document_space(true).is_some());
+
+		editor.handle_message(DocumentMessage::ZoomCanvasTo100Percent).await;
+		assert_eq!(editor.active_document().document_ptz.zoom(), 1.);
+	}
+
+	#[tokio::test]
+	async fn wheeling_in_at_the_deepest_zoom_leaves_the_view_in_place() {
+		use crate::consts::VIEWPORT_ZOOM_SCALE_MAX;
+		use crate::messages::input_mapper::utility_types::pointer::{EditorPointerState, ScrollDelta};
+
+		let mut editor = EditorTestUtils::create();
+		editor.new_document().await;
+		editor.set_viewport_size(DVec2::ZERO, DVec2::new(800., 600.)).await;
+		editor.handle_message(NavigationMessage::CanvasZoomSet { zoom_factor: VIEWPORT_ZOOM_SCALE_MAX }).await;
+		let pan = editor.active_document().document_ptz.pan;
+
+		// Ctrl+wheel zooming in, which heads toward the pointer away from the viewport's center
+		let editor_mouse_state = EditorPointerState {
+			editor_position: DVec2::new(100., 100.),
+			scroll_delta: ScrollDelta { x: 0., y: -100., z: 0. },
+			..Default::default()
+		};
+		editor
+			.input(InputPreprocessorMessage::WheelScroll {
+				editor_mouse_state,
+				modifier_keys: ModifierKeys::CONTROL,
+			})
+			.await;
+
+		let ptz = editor.active_document().document_ptz;
+		assert_eq!(ptz.zoom(), VIEWPORT_ZOOM_SCALE_MAX);
+		assert_eq!(ptz.pan, pan);
+	}
 
 	#[tokio::test]
 	async fn deleting_the_bottom_layer_leaves_the_layer_above_it_the_empty_stack_value() {

@@ -14,16 +14,20 @@ use crate::messages::viewport::ToPhysical;
 use core::borrow::Borrow;
 use core::f64::consts::{FRAC_PI_2, PI, TAU};
 use glam::{DAffine2, DVec2};
-use graphene_std::ATTR_TRANSFORM;
-use graphene_std::list::List;
+use graph_craft::document::value::TaggedValue;
+use graph_craft::document::{NodeId, NodeNetwork};
+use graphene_std::list::{Item, List};
 use graphene_std::math::quad::Quad;
+use graphene_std::renderer::RenderMetadata;
 use graphene_std::renderer::vello_scene_builder::VelloSceneBuilder;
 use graphene_std::text::{TextAlign, TextContext, TypesettingConfig};
-use graphene_std::vector::click_target::ClickTargetType;
+use graphene_std::vector::click_target::{ClickTarget, ClickTargetType};
 use graphene_std::vector::misc::point_to_dvec2;
-use graphene_std::vector::{PointId, SegmentId, Vector, VectorGeometry, no_paths, paths_from_list_row_attributes};
+use graphene_std::vector::{PointId, SegmentId, Vector, VectorGeometry, no_paths, path, paths_from_list_row_attributes};
+use graphene_std::{ATTR_TRANSFORM, NodeParameter};
 use kurbo::{self, BezPath, ParamCurve};
 use kurbo::{Affine, PathSeg};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use vello_gpu::peniko;
@@ -197,30 +201,21 @@ impl OverlaysVisibilitySettings {
 	}
 }
 
+/// Records overlay draw commands, which the graph runtime replays over each new frame of artwork.
+/// Commands can look up layers in that frame's render, so the overlays stay aligned with the artwork.
 #[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct OverlayContext {
 	// Serde functionality isn't used but is required by the message system macros
 	#[serde(skip)]
-	internal: Arc<Mutex<OverlayContextInternal>>,
+	commands: Arc<Mutex<Vec<OverlayCommand>>>,
 	pub viewport: ViewportMessageHandler,
 	pub visibility_settings: OverlaysVisibilitySettings,
 }
 
-impl Clone for OverlayContext {
-	fn clone(&self) -> Self {
-		let internal = self.internal.lock().expect("Failed to lock internal overlay context");
-		let visibility_settings = internal.visibility_settings;
-		drop(internal); // Explicitly release the lock before cloning the Arc<Mutex<_>>
-		Self {
-			internal: self.internal.clone(),
-			viewport: self.viewport,
-			visibility_settings,
-		}
-	}
-}
+type OverlayCommand = Box<dyn Fn(&mut OverlayContextInternal, &RenderedLayers) + Send>;
 
-// Manual implementations since VelloSceneBuilder doesn't implement PartialEq or Debug
+// Manual implementations since the commands are closures
 impl PartialEq for OverlayContext {
 	fn eq(&self, other: &Self) -> bool {
 		self.viewport == other.viewport && self.visibility_settings == other.visibility_settings
@@ -230,21 +225,9 @@ impl PartialEq for OverlayContext {
 impl std::fmt::Debug for OverlayContext {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("OverlayContext")
-			.field("scene", &"VelloSceneBuilder { ... }")
 			.field("viewport", &self.viewport)
 			.field("visibility_settings", &self.visibility_settings)
-			.finish()
-	}
-}
-
-// Default implementation for VelloSceneBuilder
-impl Default for OverlayContext {
-	fn default() -> Self {
-		Self {
-			internal: Mutex::new(OverlayContextInternal::default()).into(),
-			viewport: ViewportMessageHandler::default(),
-			visibility_settings: OverlaysVisibilitySettings::default(),
-		}
+			.finish_non_exhaustive()
 	}
 }
 
@@ -253,98 +236,234 @@ impl core::hash::Hash for OverlayContext {
 	fn hash<H: std::hash::Hasher>(&self, _state: &mut H) {}
 }
 
+/// Layer geometry and transforms from one render, used to place overlays over its artwork.
+#[derive(Debug, Default)]
+pub struct RenderedLayers {
+	/// The footprint transform of each rendered layer, from document space to the viewport.
+	footprints: HashMap<NodeId, DAffine2>,
+	local_transforms: HashMap<NodeId, DAffine2>,
+	/// The outline targets of each layer, or its click targets if it has no outlines.
+	/// A group's targets exclude those of its descendants.
+	targets: HashMap<NodeId, Vec<Arc<ClickTarget>>>,
+	/// The output of each Path node, computed by applying its modification to the input the render recorded.
+	path_vectors: HashMap<NodeId, VectorGeometry>,
+	layer_vectors: HashMap<NodeId, Arc<Item<Vector>>>,
+}
+
+/// Identifies where a layer's editable vector and its transform come from, matching `compute_modified_vector` and `transform_to_viewport_if_feeds`.
+#[derive(Clone, Copy, Debug)]
+pub struct LayerVectorSource {
+	pub layer: LayerNodeIdentifier,
+	/// The visible upstream Path node. Its rendered output is the vector if the render recorded it.
+	pub path_node: Option<NodeId>,
+	pub local_transform_feeds: bool,
+	/// The editor's transform from the editable vector to the viewport, for when the render lacks the layer.
+	pub layer_to_viewport: DAffine2,
+}
+
+impl RenderedLayers {
+	/// Collects the layers from the render metadata and computes each Path node's output from its recorded input and its modification in `network`.
+	pub fn new(metadata: &RenderMetadata, path_inputs: &HashMap<NodeId, VectorGeometry>, network: Option<&NodeNetwork>) -> Self {
+		let mut targets = metadata.click_targets.clone();
+		targets.extend(metadata.outlines.iter().map(|(node, outlines)| (*node, outlines.clone())));
+
+		let path_vectors = path_inputs
+			.iter()
+			.map(|(&path_node, input)| {
+				let mut vector = input.clone();
+				let modification = network
+					.and_then(|network| network.nodes.get(&path_node))
+					.and_then(|node| node.inputs.get(path::ModificationInput::INDEX))
+					.and_then(|input| input.as_value());
+				if let Some(TaggedValue::VectorModification(modification)) = modification {
+					modification.apply(&mut vector.vector, &mut vector.paths);
+				}
+				(path_node, vector)
+			})
+			.collect();
+
+		Self {
+			footprints: metadata.upstream_footprints.iter().map(|(node, footprint)| (*node, footprint.transform)).collect(),
+			local_transforms: metadata.local_transforms.clone(),
+			targets,
+			path_vectors,
+			layer_vectors: metadata.vector_data.clone(),
+		}
+	}
+
+	/// The layer's transform to the viewport, if the render has the layer.
+	fn transform_to_viewport(&self, layer: LayerNodeIdentifier, include_local: bool) -> Option<DAffine2> {
+		let node = layer.to_node();
+		let local_transform = include_local.then(|| self.local_transforms.get(&node).copied()).flatten().unwrap_or_default();
+		self.footprints.get(&node).map(|footprint| *footprint * local_transform)
+	}
+
+	/// The layer's transform to the viewport and its own targets, if the render has the layer.
+	fn layer(&self, layer: LayerNodeIdentifier) -> Option<(DAffine2, &[Arc<ClickTarget>])> {
+		let transform = self.transform_to_viewport(layer, true)?;
+		Some((transform, self.targets.get(&layer.to_node()).map(Vec::as_slice).unwrap_or_default()))
+	}
+
+	/// The viewport-space movement of the layer from `layer_to_viewport`, its transform when the overlays were made, to its transform in this render.
+	/// Returns the identity if the render lacks the layer or `layer_to_viewport` isn't invertible.
+	pub fn movement(&self, layer: LayerNodeIdentifier, layer_to_viewport: DAffine2) -> DAffine2 {
+		match self.transform_to_viewport(layer, true) {
+			Some(rendered) if layer_to_viewport.matrix2.determinant() != 0. => rendered * layer_to_viewport.inverse(),
+			_ => DAffine2::IDENTITY,
+		}
+	}
+
+	/// The layer's editable vector and its transform to the viewport, if the render has them.
+	pub fn vector(&self, source: LayerVectorSource) -> Option<(Cow<'_, VectorGeometry>, DAffine2)> {
+		let transform = self.transform_to_viewport(source.layer, source.local_transform_feeds)?;
+
+		let vector = match source.path_node.and_then(|path_node| self.path_vectors.get(&path_node)) {
+			Some(vector) => Cow::Borrowed(vector),
+			None => Cow::Owned(VectorGeometry::from_item(self.layer_vectors.get(&source.layer.to_node())?)),
+		};
+
+		Some((vector, transform))
+	}
+}
+
+fn owned(color: Option<&str>) -> Option<String> {
+	color.map(str::to_owned)
+}
+
 impl OverlayContext {
-	#[cfg_attr(test, expect(dead_code, reason = "Tests skip drawing overlays"))]
 	pub(super) fn new(viewport: ViewportMessageHandler, visibility_settings: OverlaysVisibilitySettings) -> Self {
 		Self {
-			internal: Arc::new(Mutex::new(OverlayContextInternal::new(viewport, visibility_settings))),
+			commands: Arc::default(),
 			viewport,
 			visibility_settings,
 		}
 	}
 
-	pub fn take_scene(self) -> VelloSceneBuilder<'static> {
-		let mut internal = self.internal.lock().expect("Failed to lock internal overlay context");
-		let empty_scene = overlay_scene(&internal.viewport);
-		std::mem::replace(&mut internal.scene, empty_scene)
+	/// Draws the recorded overlays, resolving layers against `rendered`.
+	pub fn render(&self, rendered: &RenderedLayers) -> VelloSceneBuilder<'static> {
+		let mut overlays = OverlayContextInternal::new(self.viewport);
+		for command in self.commands().iter() {
+			command(&mut overlays, rendered);
+		}
+		overlays.scene
 	}
 
-	fn internal(&'_ self) -> MutexGuard<'_, OverlayContextInternal> {
-		self.internal.lock().expect("Failed to lock internal overlay context")
+	fn commands(&'_ self) -> MutexGuard<'_, Vec<OverlayCommand>> {
+		self.commands.lock().expect("Failed to lock the overlay commands")
+	}
+
+	fn record(&self, command: impl Fn(&mut OverlayContextInternal) + Send + 'static) {
+		self.record_resolved(move |overlays, _| command(overlays));
+	}
+
+	fn record_resolved(&self, command: impl Fn(&mut OverlayContextInternal, &RenderedLayers) + Send + 'static) {
+		self.commands().push(Box::new(command));
+	}
+
+	/// Defers `draw` until render time and passes it the movement of `layer` since `layer_to_viewport` (see [`RenderedLayers::movement`]).
+	/// Used for overlays placed by a layer's transform, such as its transform cage.
+	pub fn follow_layer(&mut self, layer: LayerNodeIdentifier, layer_to_viewport: DAffine2, draw: impl Fn(&mut OverlayContext, DAffine2) + Send + 'static) {
+		self.with_rendered_layers(move |overlay_context, rendered| draw(overlay_context, rendered.movement(layer, layer_to_viewport)));
+	}
+
+	/// Defers `draw` until render time and passes it the layers of the render the overlays are shown over.
+	pub fn with_rendered_layers(&mut self, draw: impl Fn(&mut OverlayContext, &RenderedLayers) + Send + 'static) {
+		let (viewport, visibility_settings) = (self.viewport, self.visibility_settings);
+		self.record_resolved(move |overlays, rendered| {
+			let overlay_context = &mut OverlayContext::new(viewport, visibility_settings);
+			draw(overlay_context, rendered);
+
+			for command in overlay_context.commands().iter() {
+				command(overlays, rendered);
+			}
+		});
 	}
 
 	pub fn quad(&mut self, quad: Quad, stroke_color: Option<&str>, color_fill: Option<&str>) {
-		self.internal().quad(quad, stroke_color, color_fill);
+		let (stroke_color, color_fill) = (owned(stroke_color), owned(color_fill));
+		self.record(move |overlays| overlays.quad(quad, stroke_color.as_deref(), color_fill.as_deref()));
 	}
 
 	pub fn draw_triangle(&mut self, base: DVec2, direction: DVec2, size: f64, color_fill: Option<&str>, color_stroke: Option<&str>) {
-		self.internal().draw_triangle(base, direction, size, color_fill, color_stroke);
+		let (color_fill, color_stroke) = (owned(color_fill), owned(color_stroke));
+		self.record(move |overlays| overlays.draw_triangle(base, direction, size, color_fill.as_deref(), color_stroke.as_deref()));
 	}
 
 	pub fn dashed_quad(&mut self, quad: Quad, stroke_color: Option<&str>, color_fill: Option<&str>, dash_width: Option<f64>, dash_gap_width: Option<f64>, dash_offset: Option<f64>) {
-		self.internal().dashed_quad(quad, stroke_color, color_fill, dash_width, dash_gap_width, dash_offset);
+		let (stroke_color, color_fill) = (owned(stroke_color), owned(color_fill));
+		self.record(move |overlays| overlays.dashed_quad(quad, stroke_color.as_deref(), color_fill.as_deref(), dash_width, dash_gap_width, dash_offset));
 	}
 
 	pub fn polygon(&mut self, polygon: &[DVec2], stroke_color: Option<&str>, color_fill: Option<&str>) {
-		self.internal().polygon(polygon, stroke_color, color_fill);
+		let (polygon, stroke_color, color_fill) = (polygon.to_vec(), owned(stroke_color), owned(color_fill));
+		self.record(move |overlays| overlays.polygon(&polygon, stroke_color.as_deref(), color_fill.as_deref()));
 	}
 
 	pub fn dashed_polygon(&mut self, polygon: &[DVec2], stroke_color: Option<&str>, color_fill: Option<&str>, dash_width: Option<f64>, dash_gap_width: Option<f64>, dash_offset: Option<f64>) {
-		self.internal().dashed_polygon(polygon, stroke_color, color_fill, dash_width, dash_gap_width, dash_offset);
+		let (polygon, stroke_color, color_fill) = (polygon.to_vec(), owned(stroke_color), owned(color_fill));
+		self.record(move |overlays| overlays.dashed_polygon(&polygon, stroke_color.as_deref(), color_fill.as_deref(), dash_width, dash_gap_width, dash_offset));
 	}
 
 	pub fn line(&mut self, start: DVec2, end: DVec2, color: Option<&str>, thickness: Option<f64>) {
-		self.internal().line(start, end, color, thickness);
+		let color = owned(color);
+		self.record(move |overlays| overlays.line(start, end, color.as_deref(), thickness));
 	}
 
 	#[allow(clippy::too_many_arguments)]
 	pub fn dashed_line(&mut self, start: DVec2, end: DVec2, color: Option<&str>, thickness: Option<f64>, dash_width: Option<f64>, dash_gap_width: Option<f64>, dash_offset: Option<f64>) {
-		self.internal().dashed_line(start, end, color, thickness, dash_width, dash_gap_width, dash_offset);
+		let color = owned(color);
+		self.record(move |overlays| overlays.dashed_line(start, end, color.as_deref(), thickness, dash_width, dash_gap_width, dash_offset));
 	}
 
 	pub fn hover_manipulator_handle(&mut self, position: DVec2, selected: bool) {
-		self.internal().hover_manipulator_handle(position, selected);
+		self.record(move |overlays| overlays.hover_manipulator_handle(position, selected));
 	}
 
 	pub fn hover_manipulator_anchor(&mut self, position: DVec2, selected: bool) {
-		self.internal().hover_manipulator_anchor(position, selected);
+		self.record(move |overlays| overlays.hover_manipulator_anchor(position, selected));
 	}
 
 	pub fn manipulator_handle(&mut self, position: DVec2, selected: bool, color: Option<&str>) {
-		self.internal().manipulator_handle(position, selected, color);
+		let color = owned(color);
+		self.record(move |overlays| overlays.manipulator_handle(position, selected, color.as_deref()));
 	}
 
 	pub fn manipulator_anchor(&mut self, position: DVec2, selected: bool, color: Option<&str>) {
-		self.internal().manipulator_anchor(position, selected, color);
+		let color = owned(color);
+		self.record(move |overlays| overlays.manipulator_anchor(position, selected, color.as_deref()));
 	}
 
 	pub fn gradient_color_stop(&mut self, position: DVec2, emphasis: GizmoEmphasis, color: &str, small: bool) {
-		self.internal().gradient_color_stop(position, emphasis, color, small);
+		let color = color.to_owned();
+		self.record(move |overlays| overlays.gradient_color_stop(position, emphasis, &color, small));
 	}
 
 	pub fn gradient_midpoint(&mut self, position: DVec2, emphasis: GizmoEmphasis, angle: f64) {
-		self.internal().gradient_midpoint(position, emphasis, angle);
+		self.record(move |overlays| overlays.gradient_midpoint(position, emphasis, angle));
 	}
 
 	pub fn resize_handle(&mut self, position: DVec2, rotation: f64) {
-		self.internal().resize_handle(position, rotation);
+		self.record(move |overlays| overlays.resize_handle(position, rotation));
 	}
 
 	pub fn skew_handles(&mut self, edge_start: DVec2, edge_end: DVec2) {
-		self.internal().skew_handles(edge_start, edge_end);
+		self.record(move |overlays| overlays.skew_handles(edge_start, edge_end));
 	}
 
 	pub fn square(&mut self, position: DVec2, size: Option<f64>, color_fill: Option<&str>, color_stroke: Option<&str>) {
-		self.internal().square(position, size, color_fill, color_stroke);
+		let (color_fill, color_stroke) = (owned(color_fill), owned(color_stroke));
+		self.record(move |overlays| overlays.square(position, size, color_fill.as_deref(), color_stroke.as_deref()));
 	}
 
 	/// Fills a square dot about `size` pixels across at each position, all in one fill, with their edges on whole physical pixels so they stay crisp.
 	pub fn dots(&mut self, positions: &[DVec2], size: f64, color: Option<&str>) {
-		self.internal().dots(positions, size, color);
+		let (positions, color) = (positions.to_vec(), owned(color));
+		self.record(move |overlays| overlays.dots(&positions, size, color.as_deref()));
 	}
 
 	pub fn circle(&mut self, position: DVec2, radius: f64, color_fill: Option<&str>, color_stroke: Option<&str>) {
-		self.internal().circle(position, radius, color_fill, color_stroke);
+		let (color_fill, color_stroke) = (owned(color_fill), owned(color_stroke));
+		self.record(move |overlays| overlays.circle(position, radius, color_fill.as_deref(), color_stroke.as_deref()));
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -363,106 +482,135 @@ impl OverlayContext {
 		dash_gap_width: Option<f64>,
 		dash_offset: Option<f64>,
 	) {
-		self.internal().dashed_ellipse(
-			center,
-			radius_x,
-			radius_y,
-			rotation,
-			start_angle,
-			end_angle,
-			counterclockwise,
-			color_fill,
-			color_stroke,
-			dash_width,
-			dash_gap_width,
-			dash_offset,
-		);
+		let (color_fill, color_stroke) = (owned(color_fill), owned(color_stroke));
+		self.record(move |overlays| {
+			overlays.dashed_ellipse(
+				center,
+				radius_x,
+				radius_y,
+				rotation,
+				start_angle,
+				end_angle,
+				counterclockwise,
+				color_fill.as_deref(),
+				color_stroke.as_deref(),
+				dash_width,
+				dash_gap_width,
+				dash_offset,
+			)
+		});
 	}
 
 	pub fn draw_arc(&mut self, center: DVec2, radius: f64, start_from: f64, end_at: f64) {
-		self.internal().draw_arc(center, radius, start_from, end_at);
+		self.record(move |overlays| overlays.draw_arc(center, radius, start_from, end_at));
 	}
 
 	pub fn draw_arc_gizmo_angle(&mut self, pivot: DVec2, bold_radius: f64, arc_radius: f64, offset_angle: f64, angle: f64) {
-		self.internal().draw_arc_gizmo_angle(pivot, bold_radius, arc_radius, offset_angle, angle);
+		self.record(move |overlays| overlays.draw_arc_gizmo_angle(pivot, bold_radius, arc_radius, offset_angle, angle));
 	}
 
 	pub fn draw_angle(&mut self, pivot: DVec2, radius: f64, arc_radius: f64, offset_angle: f64, angle: f64) {
-		self.internal().draw_angle(pivot, radius, arc_radius, offset_angle, angle);
+		self.record(move |overlays| overlays.draw_angle(pivot, radius, arc_radius, offset_angle, angle));
 	}
 
 	pub fn draw_scale(&mut self, start: DVec2, scale: f64, radius: f64, text: &str) {
-		self.internal().draw_scale(start, scale, radius, text);
+		let text = text.to_owned();
+		self.record(move |overlays| overlays.draw_scale(start, scale, radius, &text));
 	}
 
 	pub fn compass_rose(&mut self, compass_center: DVec2, angle: f64, show_compass_with_hover_ring: Option<bool>) {
-		self.internal().compass_rose(compass_center, angle, show_compass_with_hover_ring);
+		self.record(move |overlays| overlays.compass_rose(compass_center, angle, show_compass_with_hover_ring));
 	}
 
 	pub fn pivot(&mut self, position: DVec2, angle: f64) {
-		self.internal().pivot(position, angle);
+		self.record(move |overlays| overlays.pivot(position, angle));
 	}
 
 	pub fn dowel_pin(&mut self, position: DVec2, angle: f64, color: Option<&str>) {
-		self.internal().dowel_pin(position, angle, color);
+		let color = owned(color);
+		self.record(move |overlays| overlays.dowel_pin(position, angle, color.as_deref()));
 	}
 
 	#[allow(clippy::too_many_arguments)]
 	pub fn arc_sweep_angle(&mut self, offset_angle: f64, angle: f64, end_point_position: DVec2, bold_radius: f64, pivot: DVec2, text: &str, transform: DAffine2) {
-		self.internal().arc_sweep_angle(offset_angle, angle, end_point_position, bold_radius, pivot, text, transform);
+		let text = text.to_owned();
+		self.record(move |overlays| overlays.arc_sweep_angle(offset_angle, angle, end_point_position, bold_radius, pivot, &text, transform));
 	}
 
 	/// Used by the Pen and Path tools to outline the path of the shape.
 	pub fn outline_vector(&mut self, vector: &VectorGeometry, transform: DAffine2) {
-		self.internal().outline_vector(vector, transform);
+		let vector = vector.clone();
+		self.record(move |overlays| overlays.outline_vector(&vector, transform));
 	}
 
 	/// Used by the Pen tool in order to show how the bezier curve would look like.
 	pub fn outline_bezier(&mut self, bezier: PathSeg, transform: DAffine2) {
-		self.internal().outline_bezier(bezier, transform);
+		self.record(move |overlays| overlays.outline_bezier(bezier, transform));
 	}
 
 	/// Used by the path tool segment mode in order to show the selected segments.
 	pub fn outline_select_bezier(&mut self, bezier: PathSeg, transform: DAffine2) {
-		self.internal().outline_select_bezier(bezier, transform);
+		self.record(move |overlays| overlays.outline_select_bezier(bezier, transform));
 	}
 
 	pub fn outline_overlay_bezier(&mut self, bezier: PathSeg, transform: DAffine2) {
-		self.internal().outline_overlay_bezier(bezier, transform);
+		self.record(move |overlays| overlays.outline_overlay_bezier(bezier, transform));
 	}
 
 	/// Used by the Select tool to outline a path or a free point when selected or hovered.
 	pub fn outline(&mut self, target_types: impl Iterator<Item = impl Borrow<ClickTargetType>>, transform: DAffine2, color: Option<&str>) {
-		self.internal().outline(target_types, transform, color);
+		let (target_types, color) = (target_types.map(|target_type| target_type.borrow().clone()).collect::<Vec<_>>(), owned(color));
+		self.record(move |overlays| overlays.outline(target_types.iter(), transform, color.as_deref()));
+	}
+
+	/// Outlines each layer with its own targets from the render the overlays are shown over.
+	/// Falls back to `target_types` placed by `transform` if the render lacks any of the layers.
+	/// To outline a group, pass it together with its descendants.
+	pub fn outline_rendered_layers(&mut self, layers: Vec<LayerNodeIdentifier>, target_types: impl Iterator<Item = impl Borrow<ClickTargetType>>, transform: DAffine2, color: Option<&str>) {
+		let (target_types, color) = (target_types.map(|target_type| target_type.borrow().clone()).collect::<Vec<_>>(), owned(color));
+		self.record_resolved(move |overlays, rendered| {
+			let Some(rendered_layers) = layers.iter().map(|&layer| rendered.layer(layer)).collect::<Option<Vec<_>>>() else {
+				overlays.outline(target_types.iter(), transform, color.as_deref());
+				return;
+			};
+
+			for (layer_to_viewport, targets) in rendered_layers {
+				overlays.outline(targets.iter().map(|target| target.target_type()), layer_to_viewport, color.as_deref());
+			}
+		});
 	}
 
 	/// Strokes the path with a 1px line, leaving any open subpaths open.
 	pub fn stroke_path(&mut self, bezpath: &BezPath, transform: DAffine2, color: &str) {
-		self.internal().stroke_path(bezpath, transform, color);
+		let (bezpath, color) = (bezpath.clone(), color.to_owned());
+		self.record(move |overlays| overlays.stroke_path(&bezpath, transform, &color));
 	}
 
 	/// Fills the area inside the path. Assumes `color` is in gamma space.
 	/// Used by the Pen tool to show the path being closed.
 	pub fn fill_path(&mut self, bezpath: &BezPath, transform: DAffine2, color: &str) {
-		self.internal().fill_path(bezpath, transform, color);
+		let (bezpath, color) = (bezpath.clone(), color.to_owned());
+		self.record(move |overlays| overlays.fill_path(&bezpath, transform, &color));
 	}
 
 	/// Fills the area inside the path with a pattern. Assumes `color` is an sRGB hex string.
 	/// Used by the fill tool to show the area to be filled.
 	pub fn fill_path_pattern(&mut self, bezpath: &BezPath, transform: DAffine2, color: &str) {
-		self.internal().fill_path_pattern(bezpath, transform, color);
+		let (bezpath, color) = (bezpath.clone(), color.to_owned());
+		self.record(move |overlays| overlays.fill_path_pattern(&bezpath, transform, &color));
 	}
 
 	pub fn text(&self, text: &str, font_color: &str, background_color: Option<&str>, transform: DAffine2, padding: f64, pivot: [Pivot; 2]) {
-		let mut internal = self.internal();
-		internal.text(text, font_color, background_color, transform, padding, pivot);
+		let (text, font_color, background_color) = (text.to_owned(), font_color.to_owned(), owned(background_color));
+		self.record(move |overlays| overlays.text(&text, &font_color, background_color.as_deref(), transform, padding, pivot));
 	}
 
 	pub fn translation_box(&mut self, translation: DVec2, quad: Quad, typed_string: Option<String>) {
-		self.internal().translation_box(translation, quad, typed_string);
+		self.record(move |overlays| overlays.translation_box(translation, quad, typed_string.clone()));
 	}
 }
 
+#[derive(Clone, Copy)]
 pub enum Pivot {
 	Start,
 	Middle,
@@ -476,10 +624,9 @@ pub enum DrawHandles {
 	None,
 }
 
-pub(super) struct OverlayContextInternal {
+struct OverlayContextInternal {
 	scene: VelloSceneBuilder<'static>,
 	viewport: ViewportMessageHandler,
-	visibility_settings: OverlaysVisibilitySettings,
 }
 
 /// An empty scene covering the viewport's physical pixels, matching the resolution the viewport renders at.
@@ -491,18 +638,78 @@ fn overlay_scene(viewport: &ViewportMessageHandler) -> VelloSceneBuilder<'static
 	VelloSceneBuilder::new(size.x as u16, size.y as u16, Affine::IDENTITY, MAX_TEXTURE_SIZE)
 }
 
-impl Default for OverlayContextInternal {
-	fn default() -> Self {
-		Self::new(ViewportMessageHandler::default(), OverlaysVisibilitySettings::default())
+/// How closely the segments that [`pieces_in_view`] walks follow an overlay's curves, in logical pixels.
+const OVERLAY_SHAPE_TOLERANCE: f64 = 0.1;
+
+/// Whether `outer` contains all of `inner`.
+fn rect_contains(outer: kurbo::Rect, inner: kurbo::Rect) -> bool {
+	inner.x0 >= outer.x0 && inner.y0 >= outer.y0 && inner.x1 <= outer.x1 && inner.y1 <= outer.y1
+}
+
+/// The parts of `path` that may show within `visible`, each with how far along its subpath it starts.
+/// A segment crossing the edge of `visible` is split in half until each half lies inside or outside it, so one far larger than the viewport costs only the log of its size.
+fn pieces_in_view(path: &BezPath, visible: kurbo::Rect) -> Vec<(f64, BezPath)> {
+	// Halves this small are kept whole, as are those split this many times
+	const SMALLEST_SPLIT: f64 = 1.;
+	const MAX_SPLITS: u32 = 64;
+	const ARC_LENGTH_ACCURACY: f64 = 1e-3;
+
+	let overlaps = |bounds: kurbo::Rect| bounds.x0 <= visible.x1 && bounds.x1 >= visible.x0 && bounds.y0 <= visible.y1 && bounds.y1 >= visible.y0;
+
+	let mut pieces: Vec<(f64, BezPath)> = Vec::new();
+	let (mut previous, mut subpath_start) = (kurbo::Point::ZERO, kurbo::Point::ZERO);
+	let mut distance = 0.;
+	// Whether the last piece ends where the next kept segment starts, so that segment extends it
+	let mut continuing = false;
+
+	for element in path.elements() {
+		let segment = match *element {
+			kurbo::PathEl::MoveTo(point) => {
+				(previous, subpath_start, distance, continuing) = (point, point, 0., false);
+				continue;
+			}
+			kurbo::PathEl::LineTo(point) => PathSeg::Line(kurbo::Line::new(previous, point)),
+			kurbo::PathEl::QuadTo(control, point) => PathSeg::Quad(kurbo::QuadBez::new(previous, control, point)),
+			kurbo::PathEl::CurveTo(control_start, control_end, point) => PathSeg::Cubic(kurbo::CubicBez::new(previous, control_start, control_end, point)),
+			kurbo::PathEl::ClosePath => PathSeg::Line(kurbo::Line::new(previous, subpath_start)),
+		};
+		previous = segment.end();
+
+		// Halves wait on a stack, the second beneath the first, so they're visited in order along the path
+		let mut pending = vec![(segment, 0)];
+		while let Some((segment, splits)) = pending.pop() {
+			let bounds = kurbo::Shape::bounding_box(&segment);
+			let kept = overlaps(bounds);
+			if kept && !rect_contains(visible, bounds) && bounds.width().max(bounds.height()) > SMALLEST_SPLIT && splits < MAX_SPLITS {
+				let (first, second) = segment.subdivide();
+				pending.push((second, splits + 1));
+				pending.push((first, splits + 1));
+				continue;
+			}
+
+			if kept {
+				if !continuing {
+					let mut piece = BezPath::new();
+					piece.move_to(segment.start());
+					pieces.push((distance, piece));
+				}
+				if let Some((_, piece)) = pieces.last_mut() {
+					piece.push(segment.as_path_el());
+				}
+			}
+			continuing = kept;
+			distance += kurbo::ParamCurveArclen::arclen(&segment, ARC_LENGTH_ACCURACY);
+		}
 	}
+
+	pieces
 }
 
 impl OverlayContextInternal {
-	pub(super) fn new(viewport: ViewportMessageHandler, visibility_settings: OverlaysVisibilitySettings) -> Self {
+	fn new(viewport: ViewportMessageHandler) -> Self {
 		Self {
 			scene: overlay_scene(&viewport),
 			viewport,
-			visibility_settings,
 		}
 	}
 
@@ -575,7 +782,7 @@ impl OverlayContextInternal {
 			stroke = stroke.with_dashes(dash_offset.unwrap_or(0.), [dash_width, dash_gap]);
 		}
 
-		self.scene.stroke(&stroke, transform, Self::parse_color(stroke_color), None, &path);
+		self.stroke_in_view(&stroke, Self::parse_color(stroke_color), &path);
 	}
 
 	fn line(&mut self, start: DVec2, end: DVec2, color: Option<&str>, thickness: Option<f64>) {
@@ -584,8 +791,6 @@ impl OverlayContextInternal {
 
 	#[allow(clippy::too_many_arguments)]
 	fn dashed_line(&mut self, start: DVec2, end: DVec2, color: Option<&str>, thickness: Option<f64>, dash_width: Option<f64>, dash_gap_width: Option<f64>, dash_offset: Option<f64>) {
-		let transform = self.get_transform();
-
 		let start = self.snap_to_physical_pixel_center(start);
 		let end = self.snap_to_physical_pixel_center(end);
 
@@ -600,7 +805,7 @@ impl OverlayContextInternal {
 			stroke = stroke.with_dashes(dash_offset.unwrap_or(0.), [dash_width, dash_gap]);
 		}
 
-		self.scene.stroke(&stroke, transform, Self::parse_color(color.unwrap_or(COLOR_OVERLAY_BLUE)), None, &path);
+		self.stroke_in_view(&stroke, Self::parse_color(color.unwrap_or(COLOR_OVERLAY_BLUE)), &path);
 	}
 
 	fn manipulator_handle(&mut self, position: DVec2, selected: bool, color: Option<&str>) {
@@ -720,6 +925,26 @@ impl OverlayContextInternal {
 		kurbo::Affine::scale(self.viewport.scale())
 	}
 
+	/// Strokes `shape`, given in logical pixels, dashing only the parts near the viewport when the stroke is dashed, since a shape reaching far past it
+	/// (as deep zoom makes them) would have more dashes than memory holds. Each part keeps the dash phase it has along the whole shape.
+	fn stroke_in_view(&mut self, stroke: &kurbo::Stroke, color: peniko::Color, shape: &impl kurbo::Shape) {
+		let transform = self.get_transform();
+
+		let margin = stroke.width + 1.;
+		let size = self.viewport.size().into_dvec2();
+		let visible = kurbo::Rect::new(-margin, -margin, size.x + margin, size.y + margin);
+
+		if stroke.dash_pattern.is_empty() || rect_contains(visible, shape.bounding_box()) {
+			self.scene.stroke(stroke, transform, color, None, shape);
+			return;
+		}
+
+		for (distance, piece) in pieces_in_view(&shape.to_path(OVERLAY_SHAPE_TOLERANCE), visible) {
+			let piece_stroke = stroke.clone().with_dashes(stroke.dash_offset + distance, stroke.dash_pattern.iter().copied());
+			self.scene.stroke(&piece_stroke, transform, color, None, &piece);
+		}
+	}
+
 	fn square(&mut self, position: DVec2, size: Option<f64>, color_fill: Option<&str>, color_stroke: Option<&str>) {
 		let size = size.unwrap_or(MANIPULATOR_GROUP_MARKER_SIZE);
 		let color_fill = color_fill.unwrap_or(COLOR_OVERLAY_WHITE);
@@ -800,7 +1025,7 @@ impl OverlayContextInternal {
 		if let Some(dash_width) = dash_width {
 			stroke = stroke.with_dashes(dash_offset.unwrap_or(0.), [dash_width, dash_gap_width.unwrap_or(1.)]);
 		}
-		self.scene.stroke(&stroke, transform, Self::parse_color(color_stroke.unwrap_or(COLOR_OVERLAY_BLUE)), None, &arc);
+		self.stroke_in_view(&stroke, Self::parse_color(color_stroke.unwrap_or(COLOR_OVERLAY_BLUE)), &arc);
 	}
 
 	fn draw_arc(&mut self, center: DVec2, radius: f64, start_from: f64, end_at: f64) {
@@ -1289,5 +1514,41 @@ impl OverlayContextInternal {
 		let physical_size = (size * scale).round().max(1.);
 		let physical_corner = (position * scale - physical_size / 2.).round();
 		(physical_corner / scale, physical_size / scale)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	const VISIBLE: kurbo::Rect = kurbo::Rect::new(0., 0., 800., 600.);
+
+	#[test]
+	fn a_huge_line_keeps_only_its_part_in_view_at_its_distance_along_the_line() {
+		let mut path = BezPath::new();
+		path.move_to((-1e12, 300.));
+		path.line_to((1e12, 300.));
+
+		let pieces = pieces_in_view(&path, VISIBLE);
+		assert_eq!(pieces.len(), 1);
+
+		// The piece starts as far along as its start lies from the line's, so its dashes line up with the whole line's
+		let (distance, piece) = &pieces[0];
+		let start = piece.elements()[0].end_point().unwrap_or_default();
+		assert!((-2.0..=0.).contains(&start.x), "the piece starts at {start:?}");
+		assert!((distance - (start.x + 1e12)).abs() < 1e-3, "the piece starts {distance} along the line");
+	}
+
+	#[test]
+	fn a_huge_circle_through_the_view_keeps_a_few_short_pieces() {
+		let radius = 1e12;
+		let circle = kurbo::Circle::new((400. - radius, 300.), radius);
+
+		// The circle's path starts at its rightmost point, in view, so the part in view is split between its start and end
+		let pieces = pieces_in_view(&kurbo::Shape::to_path(&circle, OVERLAY_SHAPE_TOLERANCE), VISIBLE);
+		assert!((1..=2).contains(&pieces.len()), "{} pieces", pieces.len());
+
+		let elements: usize = pieces.iter().map(|(_, piece)| piece.elements().len()).sum();
+		assert!(elements < 1000, "{elements} elements");
 	}
 }

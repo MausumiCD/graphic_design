@@ -3,7 +3,7 @@ use crate::messages::frontend::FrontendMessage;
 use atlas::ThumbnailAtlasLayout;
 use glam::{DAffine2, DVec2, UVec2};
 use graph_craft::application_io::PlatformEditorApi;
-use graph_craft::document::{NodeId, NodeNetwork};
+use graph_craft::document::NodeId;
 use graphene_std::application_io::{ApplicationIo, Texture};
 use graphene_std::bounds::RenderBoundingBox;
 use graphene_std::gradient::Gradient;
@@ -12,12 +12,11 @@ use graphene_std::ops::ConvertAsync;
 #[cfg(all(target_family = "wasm", feature = "wasm"))]
 use graphene_std::platform_application_io::canvas_utils::{Canvas, CanvasHandle};
 use graphene_std::raster_types::{CPU, GPU, Raster};
-use graphene_std::renderer::{Render, RenderParams, RenderSvgSegmentList, SvgRender};
-use graphene_std::transform::{Footprint, RenderQuality};
+use graphene_std::renderer::Render;
+use graphene_std::transform::Footprint;
 use graphene_std::vector::Vector;
 use graphene_std::{Artboard, Color, Context, ContextFeatures, Graphic};
 use interpreted_executor::dynamic_executor::DynamicExecutor;
-use interpreted_executor::layer_paths::layer_content;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -83,12 +82,9 @@ impl Thumbnails {
 	}
 
 	/// Finds the proto node giving each layer's content in the newly compiled graph, marking the layers whose proto node changed as stale.
-	pub fn update_sources(&mut self, layer_paths: &[Vec<NodeId>], network: &NodeNetwork, executor: &DynamicExecutor) {
-		// O(layers * depth)
-		let sources: HashMap<NodeId, NodeId> = layer_paths
-			.iter()
-			.filter_map(|layer_path| Some((*layer_path.last()?, thumbnail_source(layer_path, network, executor)?)))
-			.collect();
+	pub fn update_sources(&mut self, layers: &[(NodeId, Vec<NodeId>)], executor: &DynamicExecutor) {
+		let source_map = executor.tree().source_map();
+		let sources: HashMap<NodeId, NodeId> = layers.iter().filter_map(|(layer, source)| Some((*layer, source_map.get(source.as_slice())?.0))).collect();
 
 		// A proto node's ID hashes everything upstream of it, so a layer whose source kept its ID shows the same content
 		let changed = sources.iter().filter(|(layer, source)| self.sources.get(layer) != Some(source));
@@ -139,17 +135,13 @@ impl Thumbnails {
 			return;
 		}
 
-		if !self.render_with_vello(&contents, editor_api, responses).await {
-			for (layer, content) in &contents {
-				self.render_svg(*layer, content, responses).await;
-			}
-		}
+		self.render_with_vello(&contents, editor_api, responses).await;
 	}
 
-	/// Renders the thumbnails into atlases with Vello and shows them, giving false if Vello is unavailable.
-	async fn render_with_vello(&mut self, contents: &HashMap<NodeId, ThumbnailContent>, editor_api: &PlatformEditorApi, responses: &mut VecDeque<FrontendMessage>) -> bool {
+	/// Renders the thumbnails into atlases with Vello and shows them.
+	async fn render_with_vello(&mut self, contents: &HashMap<NodeId, ThumbnailContent>, editor_api: &PlatformEditorApi, responses: &mut VecDeque<FrontendMessage>) {
 		let Some(executor) = editor_api.application_io.as_ref().and_then(|application_io| application_io.gpu_executor()) else {
-			return false;
+			return;
 		};
 
 		let mut layers = contents.keys().copied().collect::<Vec<_>>();
@@ -166,14 +158,13 @@ impl Thumbnails {
 				Ok(texture) => texture,
 				Err(error) => {
 					log::error!("Failed to render the thumbnails of layers {layers:?}: {error}");
-					return false;
+					self.stale.extend(layers.iter().copied());
+					continue;
 				}
 			};
 
 			self.show_atlas(&layout, texture, executor, responses).await;
 		}
-
-		true
 	}
 
 	/// Reads the atlas back and draws each cell into the canvases the layer's rows show.
@@ -213,61 +204,6 @@ impl Thumbnails {
 				pixels: atlas::encode_transparent_runs(&layout.cell_pixels(&pixels, index)).into(),
 			});
 		}
-	}
-
-	async fn render_svg(&mut self, layer: NodeId, content: &ThumbnailContent, responses: &mut VecDeque<FrontendMessage>) {
-		let bounds = content.bounds(false);
-		let footprint = Footprint {
-			transform: DAffine2::from_translation(bounds[0]),
-			resolution: (bounds[1] - bounds[0]).abs().as_uvec2(),
-			quality: RenderQuality::Full,
-		};
-		let render_params = RenderParams {
-			footprint,
-			thumbnail: true,
-			..Default::default()
-		};
-		let mut render = SvgRender::new();
-		content.graphic().render_svg(&mut render, &render_params);
-		render.format_svg(bounds[0], bounds[1]);
-
-		self.show_svg(layer, render.svg.to_svg_string(), responses).await;
-	}
-
-	/// Draws the SVG into the canvases the layer's rows show, so the browser rasterizes it once rather than keeping it in the page.
-	#[cfg(all(target_family = "wasm", feature = "wasm"))]
-	async fn show_svg(&mut self, layer: NodeId, svg: String, responses: &mut VecDeque<FrontendMessage>) {
-		use base64::Engine;
-
-		let size = cell_size(self.scale);
-
-		// An SVG drawn as an image needs an intrinsic size, which the thumbnail's only gives as a view box
-		let svg = svg.replacen("<svg ", &format!("<svg width=\"{}\" height=\"{}\" ", size.x, size.y), 1);
-		let mut url = String::from("data:image/svg+xml;base64,");
-		base64::engine::general_purpose::STANDARD.encode_string(svg, &mut url);
-
-		let Ok(image) = web_sys::HtmlImageElement::new() else { return };
-		image.set_src(&url);
-		if let Err(error) = wasm_bindgen_futures::JsFuture::from(image.decode()).await {
-			log::error!("Failed to decode the thumbnail of layer {layer:?}: {error:?}");
-			return;
-		}
-
-		let canvases = self.canvases(layer);
-		for canvas in [&mut canvases.layers_panel, &mut canvases.node_graph] {
-			canvas.set_resolution(size);
-			let context = canvas.context();
-			context.clear_rect(0., 0., size.x as f64, size.y as f64);
-			let _ = context.draw_image_with_html_image_element_and_dw_and_dh(&image, 0., 0., size.x as f64, size.y as f64);
-		}
-
-		responses.push_back(canvases.update_message(layer));
-	}
-
-	#[cfg(not(all(target_family = "wasm", feature = "wasm")))]
-	async fn show_svg(&mut self, layer: NodeId, svg: String, responses: &mut VecDeque<FrontendMessage>) {
-		self.sent.insert(layer);
-		responses.push_back(FrontendMessage::UpdateNodeThumbnail { id: layer, value: svg });
 	}
 
 	#[cfg(all(target_family = "wasm", feature = "wasm"))]
@@ -336,11 +272,11 @@ impl ThumbnailContent {
 		}
 	}
 
-	/// The area the content covers once rendered, counting the effects drawn through maps and images only if they're `maps_resolved`, which an SVG without a GPU leaves out.
-	fn content_bounds(&self, maps_resolved: bool) -> RenderBoundingBox {
+	/// The area the content covers once rendered, counting the effects drawn through maps and images.
+	fn content_bounds(&self) -> RenderBoundingBox {
 		match self {
 			// Text-aware bounds, which the `BoundingBox` trait can't give `Graphic::TextList` content, with the effects' reach
-			Self::Graphics(graphics) => graphene_std::renderer::graphic_list_painted_bounds(graphics, maps_resolved),
+			Self::Graphics(graphics) => graphene_std::renderer::graphic_list_painted_bounds(graphics, true),
 			// The clipping rectangles rather than the content, since the renderer clips content to them
 			Self::Artboards(artboards) => artboard_clip_bounds(artboards),
 			Self::Text(text) => graphene_std::renderer::text_list_bounding_box(text, DAffine2::IDENTITY),
@@ -348,52 +284,13 @@ impl ThumbnailContent {
 	}
 
 	/// The area the thumbnail shows, centered on the content at the thumbnail's aspect ratio.
-	fn bounds(&self, maps_resolved: bool) -> [DVec2; 2] {
-		let bounds = match self.content_bounds(maps_resolved) {
+	fn bounds(&self) -> [DVec2; 2] {
+		let bounds = match self.content_bounds() {
 			RenderBoundingBox::Rectangle(bounds) if (bounds[1] - bounds[0]) != DVec2::ZERO => bounds,
 			_ => [DVec2::ZERO, DVec2::ONE],
 		};
 		expand_to_thumbnail_aspect(bounds)
 	}
-}
-
-/// Renders what each of these document layers adds, painted in the given order, as one SVG framed to their combined bounds, or `None` if they render nothing.
-pub fn layers_svg(layers: &[NodeId], network: &NodeNetwork, executor: &DynamicExecutor) -> Option<String> {
-	let contents: Vec<ThumbnailContent> = layers
-		.iter()
-		.filter_map(|&layer| ThumbnailContent::evaluate(executor, thumbnail_source(&[layer], network, executor)?))
-		.collect();
-
-	let bounds = contents
-		.iter()
-		.filter_map(|content| match content.content_bounds(false) {
-			RenderBoundingBox::Rectangle(bounds) if (bounds[1] - bounds[0]) != DVec2::ZERO => Some(bounds),
-			_ => None,
-		})
-		.reduce(|[min, max], [other_min, other_max]| [min.min(other_min), max.max(other_max)])?;
-
-	let render_params = RenderParams {
-		footprint: Footprint::from_bounds(bounds, RenderQuality::Full),
-		thumbnail: true,
-		..Default::default()
-	};
-	let mut render = SvgRender::new();
-	for content in &contents {
-		content.graphic().render_svg(&mut render, &render_params);
-	}
-	if render.svg.is_empty() {
-		return None;
-	}
-	render.format_svg(bounds[0], bounds[1]);
-
-	Some(render.svg.to_svg_string())
-}
-
-/// The proto node giving the content a layer's thumbnail shows, which is only what the layer adds if it extends the stack below it.
-fn thumbnail_source(layer_path: &[NodeId], network: &NodeNetwork, executor: &DynamicExecutor) -> Option<NodeId> {
-	let source = layer_content(layer_path, network)?.source(network)?;
-
-	executor.tree().source_map().get(source.as_slice()).map(|(id, _)| *id)
 }
 
 /// Converts the other kinds of graphical content into a graphic.

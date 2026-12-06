@@ -183,6 +183,11 @@ mod editor_commands {
 		.into()
 	}
 
+	/// Opens a transaction for a gesture made of several edits, like painting across the Layers panel's eye and lock buttons, which `end_transaction` closes as one history step
+	fn start_transaction() -> Message {
+		DocumentMessage::StartTransaction.into()
+	}
+
 	/// Closes out the current transaction (drag-end / text-commit end), so emits during a slider drag collapse into one history step instead of N
 	fn end_transaction() -> Message {
 		DocumentMessage::EndTransaction.into()
@@ -289,6 +294,11 @@ mod editor_commands {
 	/// Show a branch's line, or the head's line when `id` is `None`
 	fn follow_history_branch(id: Option<String>) -> Message {
 		HistoryMessage::Follow { id }.into()
+	}
+
+	/// Show the document as it was once an interaction was done, or its current state when `id` is `None`
+	fn preview_history_interaction(id: Option<String>) -> Message {
+		HistoryMessage::Preview { id }.into()
 	}
 
 	/// Put the steps not yet in history into it, when editing alone
@@ -719,11 +729,6 @@ mod editor_commands {
 		ClipboardMessage::ReadSelection { content, cut }.into()
 	}
 
-	/// The pixels of an export that `TriggerExportImage` had the frontend rasterize, which the editor encodes and saves as the chosen file type
-	fn save_rasterized_export(name: String, file_type: Ts<FileType>, width: u32, height: u32, data: Vec<u8>) -> Message {
-		PortfolioMessage::SaveRasterizedExport { name, file_type, width, height, data }.into()
-	}
-
 	/// A file headed for a known action, picked in the dialog that `TriggerBrowse` opened
 	fn ingest_picked(name: String, mime_type: String, data: Vec<u8>, action: Ts<IngestAction>) -> Message {
 		let mime = Some(mime_type.as_str()).filter(|mime| !mime.is_empty());
@@ -941,7 +946,6 @@ macro_rules! editor_proxy_types {
 }
 
 editor_proxy_types! {
-	FileType = editor::messages::frontend::utility_types::FileType;
 	IngestAction = editor::messages::portfolio::ingest::utility_types::IngestAction;
 	LayoutTarget = editor::messages::layout::utility_types::layout_widget::LayoutTarget;
 	DockingSplitDirection = editor::messages::portfolio::utility_types::DockingSplitDirection;

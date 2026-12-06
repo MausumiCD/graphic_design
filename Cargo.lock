@@ -588,7 +588,9 @@ dependencies = [
  "glam",
  "graphic-types",
  "node-macro",
+ "raster-kernels",
  "serde",
+ "text-nodes",
  "vector-types",
 ]
 
@@ -2022,9 +2024,8 @@ dependencies = [
 
 [[package]]
 name = "fastnoise-lite"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e5f3c3cc9081e5d0e18bcd50e80cd33cba47fc22f88a9da9c33ecd1c87ea5c0"
+version = "1.2.0"
+source = "git+https://github.com/Keavon/FastNoiseLite.git?rev=26c1ac62e124d68ff970c2423dcda2ef24344060#26c1ac62e124d68ff970c2423dcda2ef24344060"
 dependencies = [
  "num-traits",
 ]
@@ -2526,6 +2527,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "graph-layout"
+version = "0.0.0"
+dependencies = [
+ "criterion",
+ "glam",
+ "smallvec",
+]
+
+[[package]]
 name = "graphene-animation"
 version = "0.0.0"
 dependencies = [
@@ -2652,6 +2662,7 @@ dependencies = [
  "bytemuck",
  "core-types",
  "dyn-any",
+ "futures",
  "glam",
  "graph-craft",
  "graphene-application-io",
@@ -2669,6 +2680,7 @@ dependencies = [
  "rendering",
  "repeat-nodes",
  "reqwest",
+ "svg-convert",
  "text-nodes",
  "thiserror 2.0.21",
  "tokio",
@@ -2696,6 +2708,7 @@ dependencies = [
  "graphic-types",
  "node-macro",
  "rand",
+ "raster-kernels",
  "raster-types",
  "serde",
  "thiserror 2.0.21",
@@ -2859,6 +2872,7 @@ dependencies = [
  "futures",
  "glam",
  "graph-craft",
+ "graph-layout",
  "graphene-hash",
  "graphene-std",
  "graphite-proc-macros",
@@ -4164,6 +4178,7 @@ dependencies = [
  "math-parser",
  "node-macro",
  "rand",
+ "raster-kernels",
  "thiserror 2.0.21",
  "vector-types",
 ]
@@ -5731,6 +5746,7 @@ dependencies = [
  "glam",
  "graphene-resource",
  "graphic-types",
+ "half",
  "log",
  "raster-types",
  "thiserror 2.0.21",
@@ -5963,6 +5979,7 @@ name = "regression"
 version = "0.0.0"
 dependencies = [
  "clap",
+ "document-container",
  "document-format",
  "document-loader",
  "fern",
@@ -6004,9 +6021,11 @@ dependencies = [
  "graphene-resource",
  "graphic-types",
  "kurbo",
+ "linesweeper",
  "log",
  "num-traits",
  "parley",
+ "raster-kernels",
  "serde",
  "skrifa",
  "text-nodes",
@@ -7149,6 +7168,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "svg-convert"
+version = "0.0.0"
+dependencies = [
+ "core-types",
+ "glam",
+ "graphic-types",
+ "kurbo",
+ "linesweeper",
+ "usvg",
+]
+
+[[package]]
 name = "svgtypes"
 version = "0.16.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7991,6 +8022,7 @@ dependencies = [
  "node-macro",
  "qrcodegen",
  "rand",
+ "raster-kernels",
  "repeat-nodes",
  "rustc-hash 2.1.3",
  "serde",
@@ -8052,7 +8084,7 @@ dependencies = [
 [[package]]
 name = "vello_common"
 version = "0.3.0"
-source = "git+https://github.com/Keavon/vello.git?rev=4df331db2a02cb0f1cef4a0190dbbb2a00f4b075#4df331db2a02cb0f1cef4a0190dbbb2a00f4b075"
+source = "git+https://github.com/Keavon/vello.git?rev=9d032e642c1480c92e45889524db69a7b6a3dc07#9d032e642c1480c92e45889524db69a7b6a3dc07"
 dependencies = [
  "bytemuck",
  "fearless_simd",
@@ -8067,7 +8099,7 @@ dependencies = [
 [[package]]
 name = "vello_gpu"
 version = "0.3.0"
-source = "git+https://github.com/Keavon/vello.git?rev=4df331db2a02cb0f1cef4a0190dbbb2a00f4b075#4df331db2a02cb0f1cef4a0190dbbb2a00f4b075"
+source = "git+https://github.com/Keavon/vello.git?rev=9d032e642c1480c92e45889524db69a7b6a3dc07#9d032e642c1480c92e45889524db69a7b6a3dc07"
 dependencies = [
  "bytemuck",
  "hashbrown 0.17.1",
@@ -8081,7 +8113,7 @@ dependencies = [
 [[package]]
 name = "vello_gpu_shaders"
 version = "0.3.0"
-source = "git+https://github.com/Keavon/vello.git?rev=4df331db2a02cb0f1cef4a0190dbbb2a00f4b075#4df331db2a02cb0f1cef4a0190dbbb2a00f4b075"
+source = "git+https://github.com/Keavon/vello.git?rev=9d032e642c1480c92e45889524db69a7b6a3dc07#9d032e642c1480c92e45889524db69a7b6a3dc07"
 dependencies = [
  "naga",
  "wesl",
@@ -8539,12 +8571,15 @@ dependencies = [
  "bytemuck",
  "core-types",
  "dyn-any",
+ "fastnoise-lite",
  "futures",
  "glam",
  "graphene-application-io",
+ "graphene-resource",
  "graphic-types",
  "half",
  "log",
+ "naga",
  "node-macro",
  "raster-kernels",
  "raster-types",

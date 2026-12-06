@@ -41,6 +41,12 @@
 		const accel = operatingSystem() === "Mac" ? e.metaKey : e.ctrlKey;
 		editor.toggleNodeInspectorSectionExpanded(widgetData.id, e.altKey || accel);
 	}
+
+	function toggleVisibilityWithMiddleClick(e: MouseEvent) {
+		if (e.button !== 1 || widgetData.disabled) return;
+
+		editor.toggleNodeVisibilityInspector(widgetData.id);
+	}
 </script>
 
 <!-- TODO: Implement collapsable sections with the Inspector system -->
@@ -76,7 +82,16 @@
 			{/if}
 		{/each}
 	{:else}
-		<button class="header" class:expanded class:expandable data-inspector-reorder-handle={reorderable ? "" : undefined} onclick={toggleExpandedWithModifiers}>
+		<button
+			class="header"
+			class:expanded
+			class:expandable
+			data-inspector-reorder-handle={reorderable ? "" : undefined}
+			data-middle-drag-toggle-group={widgetData.disabled ? undefined : "inspector-section-visibility"}
+			data-drag-toggle-state={widgetData.visible ? "visible" : "hidden"}
+			onclick={toggleExpandedWithModifiers}
+			onauxclick={toggleVisibilityWithMiddleClick}
+		>
 			<div
 				class="icon-slot"
 				data-tooltip-label={!expandable ? undefined : expanded ? "Collapse (All)" : "Expand (All)"}
@@ -98,6 +113,7 @@
 				hoverIcon={widgetData.visible ? "EyeHide" : "EyeShow"}
 				tooltipDescription={widgetData.visible ? "Hide this node." : "Show this node."}
 				size={24}
+				disabled={widgetData.disabled}
 				action={(e) => {
 					editor.toggleNodeVisibilityInspector(widgetData.id);
 					e?.stopPropagation();
@@ -108,6 +124,7 @@
 				icon="Trash"
 				tooltipDescription="Delete this node from the layer chain."
 				size={24}
+				disabled={widgetData.disabled}
 				action={(e) => {
 					editor.deleteNode(widgetData.id);
 					e?.stopPropagation();
@@ -118,6 +135,7 @@
 				icon={widgetData.pinned ? "PinActive" : "PinInactive"}
 				tooltipDescription={widgetData.pinned ? "Unpin this node so it's no longer shown here when nothing is selected." : "Pin this node so it's shown here when nothing is selected."}
 				size={24}
+				disabled={widgetData.disabled}
 				action={(e) => {
 					editor.setNodePinned(widgetData.id, !widgetData.pinned);
 					e?.stopPropagation();

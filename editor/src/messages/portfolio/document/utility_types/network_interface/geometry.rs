@@ -6,184 +6,44 @@
 use super::*;
 
 impl NodeNetworkInterface {
-	/// The node body, its ports, and for a layer its visibility, lock, grip and name handles, all in node graph space.
-	pub(super) fn compute_node_click_targets(&self, node_id: &NodeId, network_path: &[NodeId]) -> Option<DocumentNodeClickTargets> {
-		let Some(node_position) = self.position(node_id, network_path) else {
-			log::error!("Could not get node position in compute_node_click_targets for node {node_id}");
-			return None;
-		};
-		let node_metadata = self.node_metadata(node_id, network_path)?;
-		let Some(document_node) = self.document_node(node_id, network_path) else {
-			log::error!("Could not get document node in compute_node_click_targets");
-			return None;
-		};
+	pub(super) fn node_input_anchor(&self, node_id: &NodeId, input_index: usize, network_path: &[NodeId]) -> Option<DVec2> {
+		let top_left = self.position(node_id, network_path)?.as_dvec2() * GRID_SIZE as f64;
+		let grid = GRID_SIZE as f64;
+		let inputs = &self.document_node(node_id, network_path)?.inputs;
 
-		let node_top_left = node_position.as_dvec2() * GRID_SIZE as f64;
-		let mut port_click_targets = Ports::new();
-
-		// A redirect dot is centered on the grid point at the connector height of an ordinary node's first row.
-		// Its body also covers the gutters beside it holding its ports, so every press near it moves the dot unless it lands on an available port.
 		if self.is_redirect_dot(node_id, network_path) {
-			const DOT_HALF_WIDTH: f64 = 15.;
-			const DOT_HALF_HEIGHT: f64 = 8.;
-
-			let center = node_top_left + DVec2::new(0., GRID_SIZE as f64);
-			port_click_targets.insert_dot_ports(center);
-			let path = rounded_rectangle_path(
-				center - DVec2::new(DOT_HALF_WIDTH, DOT_HALF_HEIGHT),
-				center + DVec2::new(DOT_HALF_WIDTH, DOT_HALF_HEIGHT),
-				[DOT_HALF_HEIGHT; 4],
-			);
-
-			return Some(DocumentNodeClickTargets {
-				node_click_target: ClickTarget::new_with_path(path, 0.),
-				port_click_targets,
-				node_type_metadata: NodeTypeClickTargets::Node,
-			});
+			return (input_index == 0).then_some(top_left + DVec2::new(0., grid));
 		}
 
-		let document_node_click_targets = if !node_metadata.persistent_metadata.is_layer() {
-			let mut input_row_count = 0;
-			for (input_index, input) in document_node.inputs.iter().enumerate() {
-				if input.is_exposed() {
-					port_click_targets.insert_node_input(input_index, input_row_count, node_top_left);
-				}
-				// Primary input row is always displayed, even if the input is not exposed
-				if input_index == 0 || input.is_exposed() {
-					input_row_count += 1;
-				}
-			}
-
-			let number_of_outputs = self.number_of_outputs(node_id, network_path);
-			// If the node has a hidden primary output, do not display the first output
-			let start_index = if self.hidden_primary_output(node_id, network_path) { 1 } else { 0 };
-			for output_index in start_index..number_of_outputs {
-				port_click_targets.insert_node_output(output_index, node_top_left);
-			}
-
-			let height = self.displayed_row_count(node_id, network_path) as u32 * GRID_SIZE;
-			let width = 5 * GRID_SIZE;
-			// Offset down by half a grid so the click target sits below the top connector strip.
-			let node_click_target_top_left = node_top_left + DVec2::new(0., HALF_GRID_SIZE as f64);
-			let node_click_target_bottom_right = node_click_target_top_left + DVec2::new(width as f64, height as f64);
-
-			let radius = 3.;
-			let path = rounded_rectangle_path(node_click_target_top_left, node_click_target_bottom_right, [radius; 4]);
-			let node_click_target = ClickTarget::new_with_path(path, 0.);
-
-			DocumentNodeClickTargets {
-				node_click_target,
-				port_click_targets,
-				node_type_metadata: NodeTypeClickTargets::Node,
-			}
-		} else {
-			port_click_targets.insert_layer_input(0, node_top_left);
-			if document_node.inputs.iter().filter(|input| input.is_exposed()).count() > 1 {
-				port_click_targets.insert_layer_input(1, node_top_left);
-			}
-			port_click_targets.insert_layer_output(node_top_left);
-
-			let layer_width_cells = self.layer_width(node_id, network_path).unwrap_or_else(|| {
-				log::error!("Could not get layer width in compute_node_click_targets");
-				0
-			});
-			let width = layer_width_cells * GRID_SIZE;
-			let height = LAYER_GRID_HEIGHT * GRID_SIZE;
-			let locked = self.is_locked(node_id, network_path);
-
-			// The layer is `2 * GRID_SIZE` tall, so its vertical center sits one grid unit below `node_top_left.y`.
-			// Visibility/lock buttons fill a 1-grid-cell square (so half-extents of HALF_GRID_SIZE each side of center).
-			const LAYER_VERTICAL_CENTER: f64 = GRID_SIZE as f64;
-			const ICON_HALF_EXTENT: f64 = HALF_GRID_SIZE as f64;
-
-			let visibility_offset = node_top_left + DVec2::new(width as f64, LAYER_VERTICAL_CENTER);
-			let path = rounded_rectangle_path(
-				DVec2::new(-ICON_HALF_EXTENT, -ICON_HALF_EXTENT) + visibility_offset,
-				DVec2::new(ICON_HALF_EXTENT, ICON_HALF_EXTENT) + visibility_offset,
-				[3.; 4],
-			);
-			let visibility_click_target = ClickTarget::new_with_path(path, 0.);
-
-			// Update lock button click target, positioned one grid unit to the left of the visibility button (only when locked)
-			let lock_click_target = if locked {
-				let lock_offset = node_top_left + DVec2::new(width as f64 - GRID_SIZE as f64, LAYER_VERTICAL_CENTER);
-				let path = rounded_rectangle_path(
-					DVec2::new(-ICON_HALF_EXTENT, -ICON_HALF_EXTENT) + lock_offset,
-					DVec2::new(ICON_HALF_EXTENT, ICON_HALF_EXTENT) + lock_offset,
-					[3.; 4],
-				);
-				Some(ClickTarget::new_with_path(path, 0.))
-			} else {
-				None
+		if self.is_layer(node_id, network_path) {
+			return match input_index {
+				0 => Some(top_left + DVec2::new(2. * grid, 2. * grid + 8.)),
+				1 if inputs.iter().filter(|input| input.is_exposed()).count() > 1 => Some(top_left + DVec2::new(0., grid)),
+				_ => None,
 			};
+		}
 
-			// The grip sits to the left of the leftmost icon, 8px wide but spanning the full layer-vertical-center band
-			const GRIP_WIDTH: f64 = 8.;
-			let icons_width = if locked { GRID_SIZE as f64 } else { 0. };
-			let grip_offset_right_edge = node_top_left + DVec2::new(width as f64 - ICON_HALF_EXTENT - icons_width, LAYER_VERTICAL_CENTER);
-			let path = rounded_rectangle_path(
-				DVec2::new(-GRIP_WIDTH, -ICON_HALF_EXTENT) + grip_offset_right_edge,
-				DVec2::new(0., ICON_HALF_EXTENT) + grip_offset_right_edge,
-				[0.; 4],
-			);
-			let grip_click_target = ClickTarget::new_with_path(path, 0.);
+		if !inputs.get(input_index)?.is_exposed() {
+			return None;
+		}
+		let row = inputs.iter().take(input_index).enumerate().filter(|(index, input)| *index == 0 || input.is_exposed()).count();
+		Some(top_left + DVec2::new(0., grid * (row as f64 + 1.)))
+	}
 
-			// The double-click rename target is sized to the text bounds, not the surrounding `.details` area,
-			// so the rest of the layer still drills into the subgraph on double-click
+	pub(super) fn node_output_anchor(&self, node_id: &NodeId, output_index: usize, network_path: &[NodeId]) -> Option<DVec2> {
+		let top_left = self.position(node_id, network_path)?.as_dvec2() * GRID_SIZE as f64;
+		let grid = GRID_SIZE as f64;
 
-			/// `.layer` margin-left (= 12), for chain layers the negative margin-left and positive padding-left cancel out, keeping content at this same offset
-			const LAYER_LEFT_MARGIN: f64 = HALF_GRID_SIZE as f64;
-			/// `.thumbnail` (70px) + its 1px side margins (= 72)
-			const THUMBNAIL_BLOCK_WIDTH: f64 = 3. * GRID_SIZE as f64;
-			/// `.details` margin-left
-			const DETAILS_LEFT_MARGIN: f64 = 8.;
-			const NAME_LEFT_OFFSET: f64 = LAYER_LEFT_MARGIN + THUMBNAIL_BLOCK_WIDTH + DETAILS_LEFT_MARGIN;
-			/// Distance from layer's right edge to visibility's left edge (= 12)
-			const VISIBILITY_INSET_FROM_LAYER_RIGHT: f64 = HALF_GRID_SIZE as f64;
-			const FONT_SIZE: f64 = 14.;
+		if self.is_redirect_dot(node_id, network_path) {
+			return (output_index == 0).then_some(top_left + DVec2::new(0., grid));
+		}
 
-			let display_name = self.display_name(node_id, network_path);
-			let name_click_target = if display_name.is_empty() {
-				None
-			} else {
-				let name_left = node_top_left.x + NAME_LEFT_OFFSET;
-				let icons_reserve = VISIBILITY_INSET_FROM_LAYER_RIGHT + icons_width + GRIP_WIDTH;
-				let name_right_max = node_top_left.x + width as f64 - icons_reserve;
-				let name_width = text_width(&display_name, FONT_SIZE);
-				let name_right = (name_left + name_width).min(name_right_max);
-				if name_right > name_left {
-					// The 1-grid-tall name strip is centered vertically in the 2-grid-tall layer.
-					let name_top = node_top_left.y + HALF_GRID_SIZE as f64;
-					let name_bottom = node_top_left.y + GRID_SIZE as f64 + HALF_GRID_SIZE as f64;
-					let path = rounded_rectangle_path(DVec2::new(name_left, name_top), DVec2::new(name_right, name_bottom), [3.; 4]);
-					Some(ClickTarget::new_with_path(path, 0.))
-				} else {
-					None
-				}
-			};
+		if self.is_layer(node_id, network_path) {
+			return (output_index == 0).then_some(top_left + DVec2::new(2. * grid, -8.));
+		}
 
-			// The layer click target spans the layer and its chain background
-			let chain_width_grid_spaces = self.chain_width(node_id, network_path);
-
-			let node_bottom_right = node_top_left + DVec2::new(width as f64, height as f64);
-			let chain_top_left = node_top_left - DVec2::new((chain_width_grid_spaces * GRID_SIZE) as f64, 0.);
-			const CORNER_RADIUS: f64 = 10.;
-			let path = rounded_rectangle_path(chain_top_left, node_bottom_right, [CORNER_RADIUS; 4]);
-			let node_click_target = ClickTarget::new_with_path(path, 0.);
-
-			DocumentNodeClickTargets {
-				node_click_target,
-				port_click_targets,
-				node_type_metadata: NodeTypeClickTargets::Layer(Box::new(LayerClickTargets {
-					visibility_click_target,
-					lock_click_target,
-					grip_click_target,
-					name_click_target,
-				})),
-			}
-		};
-
-		Some(document_node_click_targets)
+		let hidden = output_index == 0 && self.hidden_primary_output(node_id, network_path);
+		(!hidden && output_index < self.number_of_outputs(node_id, network_path)).then_some(top_left + DVec2::new(5. * grid, grid * (output_index as f64 + 1.)))
 	}
 
 	/// The areas covered by the names beside each import and export port, which can be dragged to reorder them or right-clicked for a menu.
@@ -253,7 +113,7 @@ impl NodeNetworkInterface {
 	/// The dimmed connectors a subgraph shows for adding an import (or else export), as the index each one adds with its center. One fills the primary's place
 	/// while it's empty, and one sits an extra grid cell below the last row so it isn't mistaken for an unnamed one.
 	pub fn empty_import_export_connectors(&self, is_import: bool, network_path: &[NodeId]) -> Vec<(usize, DVec2)> {
-		if network_path.is_empty() {
+		if network_path.is_empty() || self.is_read_only(network_path) {
 			return Vec::new();
 		}
 		let Some((import_position, export_position)) = self.import_export_position(network_path) else {
@@ -292,9 +152,9 @@ impl NodeNetworkInterface {
 		Some((1..row_count).find(|&row| first_row_center + import_export_row_offset(row) > y).unwrap_or(row_count))
 	}
 
-	/// The width of a layer in grid units, which covers its thumbnail, its name and its icons. Cached
+	/// The width of a layer in grid units, which covers its thumbnail, its name and its icons, and the width of its name. Cached
 	/// because measuring the name's text is slow.
-	pub(super) fn compute_layer_width(&self, node_id: &NodeId, network_path: &[NodeId]) -> u32 {
+	pub(super) fn compute_layer_width(&self, node_id: &NodeId, network_path: &[NodeId]) -> (u32, f64) {
 		const GAP_WIDTH: f64 = 8.;
 		const FONT_SIZE: f64 = 14.;
 		let left_thumbnail_padding = GRID_SIZE as f64 / 2.;
@@ -309,7 +169,7 @@ impl NodeNetworkInterface {
 		let icon_overhang_width = GRID_SIZE as f64 / 2.;
 
 		let layer_width_pixels = left_thumbnail_padding + thumbnail_width + GAP_WIDTH + text_width + grip_padding + grip_width + lock_icon_width + icon_overhang_width;
-		((layer_width_pixels / 24.).ceil() as u32).max(8)
+		(((layer_width_pixels / 24.).ceil() as u32).max(8), text_width)
 	}
 	pub fn import_export_position(&self, network_path: &[NodeId]) -> Option<(IVec2, IVec2)> {
 		let Some(all_nodes_bounding_box) = self.all_nodes_bounding_box(network_path) else {

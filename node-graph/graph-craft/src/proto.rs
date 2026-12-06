@@ -384,16 +384,6 @@ impl ProtoNetwork {
 		nullification_node_id
 	}
 
-	pub fn source_ids(&self) -> impl Iterator<Item = &SourceId> {
-		self.nodes.iter().filter_map(|(_, node)| match &node.construction_args {
-			ConstructionArgs::Value(value) => match &**value {
-				TaggedValue::SourceId(source) => Some(source),
-				_ => None,
-			},
-			_ => None,
-		})
-	}
-
 	fn find_context_dependencies(&mut self, id: NodeId, analyzed: &mut FxHashMap<NodeId, (ContextModification, Option<NodeId>)>) -> (ContextModification, Option<NodeId>) {
 		if let Some(result) = analyzed.get(&id) {
 			return result.clone();
@@ -612,10 +602,6 @@ pub enum GraphErrorType {
 	NonConstantInput {
 		index: usize,
 	},
-	/// The input's value refers to a resource the document can't resolve to its data.
-	MissingResource {
-		index: usize,
-	},
 }
 impl Debug for GraphErrorType {
 	// TODO: format with the document graph context so the input index is the same as in the graph UI.
@@ -664,11 +650,6 @@ impl Debug for GraphErrorType {
 				"Warning: an upstream node adapts to the visible canvas area, so this node's output changes when the view is panned or zoomed"
 			),
 			GraphErrorType::NonConstantInput { index } => write!(f, "Input {} must be a fixed value rather than computed by other nodes", index + 1),
-			GraphErrorType::MissingResource { index } => write!(
-				f,
-				"Warning: input {} needs a font, image, or other resource that can't be found, so a fallback is used in its place",
-				index + 1
-			),
 		}
 	}
 }
@@ -1177,7 +1158,6 @@ mod test {
 		network.insert_context_nullification_nodes().unwrap();
 
 		assert!(nullification_filters(&network).is_empty());
-		assert_eq!(network.source_ids().copied().collect::<Vec<_>>(), vec![SourceId(1), SourceId(1)]);
 	}
 
 	fn find_node<'a>(network: &'a ProtoNetwork, name: &str) -> (NodeId, &'a ProtoNode) {

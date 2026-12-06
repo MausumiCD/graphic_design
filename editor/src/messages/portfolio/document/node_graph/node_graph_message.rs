@@ -45,6 +45,11 @@ pub enum NodeGraphMessage {
 		xy: Option<(i32, i32)>,
 		add_transaction: bool,
 	},
+	/// Adds a subgraph with nothing in it, at the given grid position or else in view, and selects it.
+	CreateEmptySubgraph {
+		node_id: Option<NodeId>,
+		xy: Option<(i32, i32)>,
+	},
 	CreateWire {
 		output_connector: OutputConnector,
 		input_connector: InputConnector,
@@ -165,6 +170,8 @@ pub enum NodeGraphMessage {
 	PointerOutsideViewport {
 		shift: Key,
 	},
+	/// Sent when the middle button is released where it was pressed in the graph, rather than having panned it.
+	MiddleClick,
 	/// Sent every frame while a dragged wire hovers a node, to expand it once the hover delay passes.
 	WireHoverTick,
 	/// Sends where everything gliding into place is drawn, along with the wires that follow it.
@@ -202,8 +209,6 @@ pub enum NodeGraphMessage {
 	SelectedNodesSet {
 		nodes: Vec<NodeId>,
 	},
-	SendClickTargets,
-	EndSendClickTargets,
 	UnloadWires,
 	SendWires,
 	UpdateVisibleNodes,
@@ -256,14 +261,16 @@ pub enum NodeGraphMessage {
 	/// With `glide`, whatever the shift moves glides to where it lands, rather than jumping there.
 	ShiftSelectedNodes {
 		direction: Direction,
-		rubber_band: bool,
 		glide: bool,
 	},
 	/// With `glide`, whatever the shift moves glides to where it lands, rather than jumping there.
 	ShiftSelectedNodesByAmount {
 		graph_delta: IVec2,
-		rubber_band: bool,
 		glide: bool,
+	},
+	/// Draws the dragged nodes `offset` grid cells from where the drag started, stored once the drag finishes.
+	DragSelectedNodes {
+		offset: IVec2,
 	},
 	TogglePreview {
 		node_id: NodeId,
@@ -381,6 +388,7 @@ impl NodeGraphMessage {
 			| Self::SetImportExportDescriptionImpl { .. } => Some(breadcrumb_network_path),
 			Self::AddNodes { .. }
 			| Self::CreateNodeFromContextMenu { .. }
+			| Self::CreateEmptySubgraph { .. }
 			| Self::CreateWire { .. }
 			| Self::CreateWires { .. }
 			| Self::ConnectUpstreamOutputToInput { .. }
@@ -417,6 +425,7 @@ impl NodeGraphMessage {
 			| Self::NudgeSelectedNodes { .. }
 			| Self::ShiftSelectedNodes { .. }
 			| Self::ShiftSelectedNodesByAmount { .. }
+			| Self::DragSelectedNodes { .. }
 			| Self::ToggleSelectedAsLayersOrNodes
 			| Self::ToggleSelectedLocked
 			| Self::ToggleSelectedIsPinned
@@ -430,6 +439,7 @@ impl NodeGraphMessage {
 			| Self::PointerMove { .. }
 			| Self::PointerUp
 			| Self::PointerOutsideViewport { .. }
+			| Self::MiddleClick
 			| Self::WireHoverTick
 			| Self::SendGlide
 			| Self::GlideTick
@@ -439,8 +449,6 @@ impl NodeGraphMessage {
 			| Self::SelectedNodesAdd { .. }
 			| Self::SelectedNodesRemove { .. }
 			| Self::SelectedNodesSet { .. }
-			| Self::SendClickTargets
-			| Self::EndSendClickTargets
 			| Self::UnloadWires
 			| Self::SendWires
 			| Self::UpdateVisibleNodes

@@ -11,14 +11,14 @@ use core_types::transform::{Footprint, Transform};
 use core_types::uuid::NodeId;
 use core_types::{
 	ATTR_BLEND_MODE, ATTR_CLIPPING_MASK, ATTR_EDITOR_LAYER_PATH, ATTR_EDITOR_MERGED_LAYERS, ATTR_GRADIENT_FORM, ATTR_OPACITY, ATTR_OPACITY_FILL, ATTR_TRANSFORM, CloneVarArgs, Color, Context, Ctx,
-	ExtractAll, OwnedContextImpl,
+	ExtractAll, InjectFootprint, OwnedContextImpl,
 };
 use core_types::{Interrupt, NodeError};
 use glam::{DAffine2, DMat2, DVec2};
 use graphic_types::Vector;
 use graphic_types::graphic::{bake_transform_into_attributes, is_paint_present};
 use graphic_types::raster_types::{CPU, GPU, Raster};
-use graphic_types::{Appearance, Cover, CoverPlacement, Coverage, Graphic, IntoGraphicList, stamp_coverage, stamped_transform};
+use graphic_types::{Appearance, Cover, CoverPlacement, Coverage, Graphic, IntoGraphicList, paint_with_envelope_effects, stamp_coverage, stamped_transform};
 use kurbo::simplify::{SimplifyOptions, simplify_bezpath};
 use kurbo::{Affine, BezPath, DEFAULT_ACCURACY, Line, ParamCurve, ParamCurveArclen, PathEl, PathSeg, Shape};
 use rand::{RngExt, SeedableRng};
@@ -28,7 +28,8 @@ use vector_types::GradientForm;
 use vector_types::gradient::{build_transform_with_y_preservation, initial_gradient_transform_for_bounding_box};
 use vector_types::vector::SetVectorPaths;
 use vector_types::vector::algorithms::bezpath_algorithms::{
-	self, SampleCountError, TValue, bezpath_area_centroid_and_area, bezpath_length_centroid_and_length, eval_pathseg_euclidean, evaluate_bezpath, split_bezpath, tangent_on_bezpath,
+	self, PoissonDiskError, PoissonDiskSampler, SampleCountError, TValue, bezpath_area_centroid_and_area, bezpath_length_centroid_and_length, eval_pathseg_euclidean, evaluate_bezpath, split_bezpath,
+	tangent_on_bezpath,
 };
 use vector_types::vector::algorithms::concave_hull::concave_hull_of_geometry;
 use vector_types::vector::algorithms::offset_bezpath::{OffsetPathError, offset_bezpath};
@@ -282,7 +283,7 @@ pub enum VaryColorsError {
 }
 
 /// Uniquely recolors the fill of every vector element to individual colors sampled along a chosen gradient.
-#[node_macro::node(category("Vector: Style"), icon("NodeVaryFillColors"), path(graphene_core::vector), version(2))]
+#[node_macro::node(category("Vector: Style"), icon("NodeVaryFillColors"), path(graphene_core::vector), version(2), footprint_invariant)]
 fn vary_fill_colors<T>(
 	_: impl Ctx,
 	/// The content with vector paths to apply the fill style to.
@@ -313,7 +314,7 @@ where
 }
 
 /// Uniquely recolors the stroke of every vector element to individual colors sampled along a chosen gradient.
-#[node_macro::node(category("Vector: Style"), icon("NodeVaryStrokeColors"), path(graphene_core::vector))]
+#[node_macro::node(category("Vector: Style"), icon("NodeVaryStrokeColors"), path(graphene_core::vector), footprint_invariant)]
 fn vary_stroke_colors<T>(
 	_: impl Ctx,
 	/// The content with vector paths to apply the stroke style to.
@@ -358,6 +359,7 @@ fn vary_cover_colors<T: VectorListIterMut>(
 	if gradient.element().is_empty() {
 		return Err(VaryColorsError::EmptyGradient);
 	}
+	let gradient = raster_kernels::evaluate_gradient_effects(gradient);
 
 	let mut content = content;
 	let length = content.vector_count();
@@ -427,10 +429,12 @@ where
 	let (_has_transform, _transform) = (_has_transform.into_element(), *_transform.element());
 
 	let mut content = content;
-	// The paint is the element alone: keeping the wire envelope's attributes would nest the paint as a group, changing how it renders
-	let mut paint = paint.into_element();
+	// Keeping the wire envelope's attributes would nest the paint as a group, changing how it renders, so only its effects carry over
+	let mut paint = paint_with_envelope_effects(paint);
 
 	// Stamp the gradient styling inputs onto any gradient paint missing them, whether the paint arrived as a picker value or a wire
+	// TODO: Stop reading whether the gradient has a form or transform, since an absent attribute should mean the same as its default.
+	// These reads tell a gradient picked in a widget, which needs styling and placing, from a wired one carrying its own, until paint inputs can tell those apart by type.
 	let (needs_form, needs_transform) = match &paint {
 		Graphic::Gradient(item) => (item.attribute::<GradientForm>(ATTR_GRADIENT_FORM).is_none(), item.attribute::<DAffine2>(ATTR_TRANSFORM).is_none()),
 		Graphic::GradientList(list) => (
@@ -553,7 +557,7 @@ where
 	};
 
 	// The wire envelope is dropped for the same reason as in `fill` above
-	let paint = paint.into_element();
+	let paint = paint_with_envelope_effects(paint);
 
 	stamp_coverage(&mut content, Coverage::new_stroke(&stroke), paint, CoverPlacement::Above);
 	content
@@ -794,7 +798,7 @@ fn unweld<V: MapVectorItems + Send + Sync + 'static>(
 }
 
 /// Wraps the points and paths of the vector content in a closed path in the shape of a rubber band stretched around everything. A curvature above zero may be given to obtain the concave hull, letting the (closed, open, or mesh-like) path or paths press into indents of the content where a ball with that curvature would be able to reach.
-#[node_macro::node(category("Vector: Point"), icon("NodeConvexHull"), path(core_types::vector))]
+#[node_macro::node(category("Vector: Point"), icon("NodeConvexHull"), path(core_types::vector), footprint_invariant)]
 fn convex_hull<V: MapVectorItems + Send>(
 	_: impl Ctx,
 	/// The vector content to envelop in the hull, which may be points, paths, or both.
@@ -1102,7 +1106,7 @@ pub enum BoxWarpError {
 	TooFewCorners,
 }
 
-#[node_macro::node(category("Vector: Deform"), icon("NodeBoxWarp"), path(core_types::vector))]
+#[node_macro::node(category("Vector: Deform"), icon("NodeBoxWarp"), path(core_types::vector), footprint_invariant)]
 fn box_warp<V: MapVectorItems + Send>(_: impl Ctx, #[implementations(Graphic, Vector)] content: Item<V>, #[expose] rectangle: Item<Vector>) -> Result<Item<V>, BoxWarpError> {
 	let target_transform: DAffine2 = rectangle.attribute_cloned_or_default(ATTR_TRANSFORM);
 	let target_paths = shared_paths_from_item_attributes(&rectangle);
@@ -1171,7 +1175,7 @@ fn bilinear_interpolate(t: DVec2, quad: &[DVec2; 4]) -> DVec2 {
 	tl * (1. - t.x) * (1. - t.y) + tr * t.x * (1. - t.y) + br * t.x * t.y + bl * (1. - t.x) * t.y
 }
 
-#[node_macro::node(category("Transform"), icon("NodePackStrips"), path(graphene_core::vector))]
+#[node_macro::node(category("Transform"), icon("NodePackStrips"), path(graphene_core::vector), footprint_invariant)]
 fn pack_strips<T: Send + Clone>(
 	_: impl Ctx,
 	#[implementations(
@@ -1473,7 +1477,7 @@ fn push_contour(vector: &mut Vector, paths: &mut List<Path>, anchors: &[u32], ma
 	push_paths(paths, runs);
 }
 
-#[node_macro::node(category("Vector: Geometry"), icon("NodeBoundingBox"), path(core_types::vector))]
+#[node_macro::node(category("Vector: Geometry"), icon("NodeBoundingBox"), path(core_types::vector), footprint_invariant)]
 fn bounding_box<V: MapVectorItems + Send>(_: impl Ctx, #[implementations(Graphic, Vector)] content: Item<V>) -> Item<V> {
 	V::map_vector_items(content, |content| {
 		let mut content = content;
@@ -1490,7 +1494,7 @@ fn bounding_box<V: MapVectorItems + Send>(_: impl Ctx, #[implementations(Graphic
 	})
 }
 
-#[node_macro::node(category("Vector: Measure"), icon("NodeDimensions"), path(core_types::vector))]
+#[node_macro::node(category("Vector: Measure"), icon("NodeDimensions"), path(core_types::vector), footprint_invariant)]
 fn dimensions(_: impl Ctx, content: Item<Vector>) -> Item<DVec2> {
 	let paths = paths_from_item_attributes(&content).unwrap_or_else(|| no_paths());
 	let dimensions = content
@@ -1509,7 +1513,7 @@ fn as_vector(_: impl Ctx, value: Item<Vector>) -> Item<Vector> {
 }
 
 /// Creates vector points at the given positions, as a point cloud with nothing connecting them. **Points to Polyline** can join them into a path.
-#[node_macro::node(category("Vector: Point"), icon("NodePointsToVector"), name("Points to Vector"), path(core_types::vector))]
+#[node_macro::node(category("Vector: Point"), icon("NodePointsToVector"), name("Points to Vector"), path(core_types::vector), footprint_invariant)]
 fn points_to_vector(
 	_: impl Ctx,
 	/// The positions to place the points at, in order.
@@ -1635,7 +1639,7 @@ fn relax_points<V: MapVectorItems + Send>(
 /// Builds a Voronoi diagram from the anchor points. Each point claims the region of space closest to it, and those regions tessellate the plane. Cells around the outside are clipped to the convex hull of the points so the diagram stays finite.
 ///
 /// When Connect Cells is off, every cell becomes its own closed, fillable subpath. When on, the cells share their common points and segments, forming a single connected mesh.
-#[node_macro::node(category("Vector: Point"), icon("NodeVoronoiCells"), path(core_types::vector))]
+#[node_macro::node(category("Vector: Point"), icon("NodeVoronoiCells"), path(core_types::vector), footprint_invariant)]
 fn voronoi_cells<V: MapVectorItems + Send>(_: impl Ctx, #[implementations(Graphic, Vector)] source: Item<V>, connect_cells: Item<bool>) -> Result<Item<V>, PointDiagramError> {
 	V::try_map_vector_items(source, |source| {
 		let mut source = source;
@@ -1658,7 +1662,7 @@ fn voronoi_cells<V: MapVectorItems + Send>(_: impl Ctx, #[implementations(Graphi
 /// Builds a Delaunay triangulation connecting the anchor points. It is the geometric dual of the **Voronoi** node: a mesh of triangles in which no point lies inside any triangle's circumscribed circle.
 ///
 /// When Connect Cells is off, every triangle becomes its own closed, fillable subpath. When on, the triangles share their common points and segments, forming a single connected mesh.
-#[node_macro::node(category("Vector: Point"), icon("NodeTriangulate"), path(core_types::vector))]
+#[node_macro::node(category("Vector: Point"), icon("NodeTriangulate"), path(core_types::vector), footprint_invariant)]
 fn triangulate<V: MapVectorItems + Send>(_: impl Ctx, #[implementations(Graphic, Vector)] source: Item<V>, connect_cells: Item<bool>) -> Result<Item<V>, PointDiagramError> {
 	V::try_map_vector_items(source, |source| {
 		let mut source = source;
@@ -2057,7 +2061,7 @@ fn map_points<V: MapVectorItems + Send>(
 			let Some(position) = vector.position(pool_index) else { continue };
 			let owned_ctx = OwnedContextImpl::from(ctx.clone()).with_index(index).with_position(position);
 
-			let mapped_position = mapped.eval(owned_ctx.into_context())?.into_element();
+			let mapped_position = mapped.eval(&owned_ctx.into_context())?.into_element();
 			if let Some(slot) = vector.0.element_mut(pool_index) {
 				*slot = mapped_position;
 			}
@@ -2552,7 +2556,7 @@ fn evaluate_path(
 	})
 }
 
-#[node_macro::node(category("Vector: Point"), icon("NodeScatterPoints"), path(core_types::vector), memoize)]
+#[node_macro::node(category("Vector: Point"), icon("NodeScatterPoints"), path(core_types::vector), version(2), memoize)]
 fn scatter_points<V: MapVectorItems + Send>(
 	_: impl Ctx,
 	#[implementations(Graphic, Vector)] content: Item<V>,
@@ -2563,36 +2567,23 @@ fn scatter_points<V: MapVectorItems + Send>(
 	#[soft(1..100)]
 	separation: Item<f64>,
 	#[hard(0..)] seed: Item<i64>,
-) -> Item<V> {
-	V::map_vector_items(content, |content| {
+) -> Result<Item<V>, PoissonDiskError> {
+	// One sampler for every vector in the content holds them all together to its limits on work
+	let mut sampler = PoissonDiskSampler::default();
+
+	V::try_map_vector_items(content, |content| {
 		let mut content = content;
 		let (separation, seed) = (*separation.element(), *seed.element());
 
-		let mut rng = rand::rngs::StdRng::seed_from_u64(seed as u64);
-
-		let mut cloud = List::new();
-
 		let content_paths = shared_paths_from_item_attributes(&content);
-		let path_with_bounding_boxes: Vec<_> = content
-			.element()
-			.stroke_bezpath_iter(&content_paths)
-			.map(|mut bezpath| {
-				// TODO: apply transform to points instead of modifying the paths
-				bezpath.close_path();
-				let bbox = bezpath.bounding_box();
-				(bezpath, bbox)
-			})
+		let bezpaths: Vec<_> = content.element().stroke_bezpath_iter(&content_paths).collect();
+
+		// Each point's ID comes from the dart that placed it, so a point keeps its ID while edits elsewhere in the shape leave it in place
+		let cloud = sampler
+			.points(&bezpaths, separation, seed as u64)?
+			.into_iter()
+			.map(|(point, hash)| Item::new_from_element(point).with_attribute(ATTR_ID, PointId::ZERO.generate_from_hash(hash)))
 			.collect();
-
-		for (i, (subpath, _)) in path_with_bounding_boxes.iter().enumerate() {
-			if subpath.segments().count() < 2 {
-				continue;
-			}
-
-			for point in bezpath_algorithms::poisson_disk_points(i, &path_with_bounding_boxes, separation, || rng.random::<f64>()) {
-				cloud.push(Item::new_from_element(point).with_attribute(ATTR_ID, PointId::generate()));
-			}
-		}
 
 		// The scattered points replace the source shape entirely, leaving no paths
 		drop(content_paths);
@@ -2601,7 +2592,7 @@ fn scatter_points<V: MapVectorItems + Send>(
 			*paths = List::new();
 		});
 
-		content
+		Ok(content)
 	})
 }
 
@@ -2836,7 +2827,7 @@ fn offset_points<V: MapVectorItems + Send>(
 /// Interpolates the geometry, appearance, and transform between multiple vector layers, producing a single morphed vector shape.
 ///
 /// *Progression* morphs through all objects. Interpolation is linear unless *Path* geometry is provided to control the trajectory between key objects. The **Origins to Polyline** node may be used to create a path with anchor points corresponding to each object. Other nodes can modify its path segments.
-#[node_macro::node(category("Vector: Deform"), icon("NodeMorph"), path(core_types::vector))]
+#[node_macro::node(category("Vector: Deform"), icon("NodeMorph"), path(core_types::vector), footprint_invariant)]
 fn morph(
 	_: impl Ctx,
 	/// The vector objects to interpolate between. Mixed graphic content is deeply flattened to keep only vector elements.
@@ -3871,12 +3862,12 @@ fn point_inside(_: impl Ctx, source: Item<Vector>, point: Item<DVec2>) -> Item<b
 
 // TODO: Return i64 instead of f64 once automatic type conversion is implemented for nodes with generic type inputs, so an integer output doesn't wall this count off from the generic math nodes.
 // TODO: (Currently automatic type conversion only works for concrete types, via the Graphene preprocessor and not the full Graphene type system.)
-#[node_macro::node(category("Data: List"), icon("NodeCount"), path(graphene_core::vector))]
+#[node_macro::node(category("Data: List"), icon("NodeCount"), path(graphene_core::vector), footprint_invariant)]
 fn count(_: impl Ctx, content: ListDyn) -> Item<f64> {
 	Item::new_from_element(content.len() as f64)
 }
 
-#[node_macro::node(category("Vector: Measure"), icon("NodeCountPoints"), path(graphene_core::vector))]
+#[node_macro::node(category("Vector: Measure"), icon("NodeCountPoints"), path(graphene_core::vector), footprint_invariant)]
 fn count_points(_: impl Ctx, content: Item<Vector>) -> Item<f64> {
 	let paths = paths_from_item_attributes(&content).unwrap_or_else(|| no_paths());
 	let count = content.element().anchor_indices(paths).len() as f64;
@@ -3886,7 +3877,7 @@ fn count_points(_: impl Ctx, content: Item<Vector>) -> Item<f64> {
 
 /// Retrieves the vec2 position (in local space) of the anchor point at the specified index within a vector element.
 /// If no value exists at that index, the position (0, 0) is returned.
-#[node_macro::node(category("Vector: Measure"), icon("NodeIndexPoints"), path(graphene_core::vector))]
+#[node_macro::node(category("Vector: Measure"), icon("NodeIndexPoints"), path(graphene_core::vector), footprint_invariant)]
 fn index_points(
 	_: impl Ctx,
 	/// The vector element containing the anchor points to be retrieved.
@@ -3912,7 +3903,7 @@ fn index_points(
 	Item::new_from_element(positions[index])
 }
 
-#[node_macro::node(category("Vector: Measure"), icon("NodePathLength"), path(core_types::vector))]
+#[node_macro::node(category("Vector: Measure"), icon("NodePathLength"), path(core_types::vector), footprint_invariant)]
 fn path_length(_: impl Ctx, source: Item<Vector>) -> Item<f64> {
 	let paths = paths_from_item_attributes(&source).unwrap_or_else(|| no_paths());
 	let transform: DAffine2 = source.attribute_cloned_or_default(ATTR_TRANSFORM);
@@ -3928,10 +3919,10 @@ fn path_length(_: impl Ctx, source: Item<Vector>) -> Item<f64> {
 	Item::new_from_element(length)
 }
 
-#[node_macro::node(category("Vector: Measure"), icon("NodeArea"), path(core_types::vector))]
-fn area(ctx: impl Ctx + CloneVarArgs + ExtractAll, content: impl Node<Context<'static>, Output = Item<Vector>>) -> Result<Item<f64>, Interrupt> {
+#[node_macro::node(category("Vector: Measure"), icon("NodeArea"), path(core_types::vector), version(2))]
+fn area(ctx: impl Ctx + CloneVarArgs + ExtractAll + InjectFootprint, content: impl Node<Context<'static>, Output = Item<Vector>>) -> Result<Item<f64>, Interrupt> {
 	let new_ctx = OwnedContextImpl::from(ctx).with_footprint(Footprint::default()).into_context();
-	let vector = content.eval(new_ctx)?;
+	let vector = content.eval(&new_ctx)?;
 
 	let transform: DAffine2 = vector.attribute_cloned_or_default(ATTR_TRANSFORM);
 	let area_scale = transform.matrix2.determinant().abs();
@@ -3947,11 +3938,15 @@ pub enum CentroidError {
 	NoPoints,
 }
 
-#[node_macro::node(category("Vector: Measure"), icon("NodeCentroid"), path(core_types::vector))]
-fn centroid(ctx: impl Ctx + CloneVarArgs + ExtractAll, content: impl Node<Context<'static>, Output = Item<Vector>>, centroid_type: Item<CentroidType>) -> Result<Item<DVec2>, Interrupt> {
+#[node_macro::node(category("Vector: Measure"), icon("NodeCentroid"), path(core_types::vector), version(2))]
+fn centroid(
+	ctx: impl Ctx + CloneVarArgs + ExtractAll + InjectFootprint,
+	content: impl Node<Context<'static>, Output = Item<Vector>>,
+	centroid_type: Item<CentroidType>,
+) -> Result<Item<DVec2>, Interrupt> {
 	let centroid_type = centroid_type.into_element();
 	let new_ctx = OwnedContextImpl::from(ctx).with_footprint(Footprint::default()).into_context();
-	let vector = content.eval(new_ctx)?;
+	let vector = content.eval(&new_ctx)?;
 
 	let transform: DAffine2 = vector.attribute_cloned_or_default(ATTR_TRANSFORM);
 	let paths = paths_from_item_attributes(&vector).unwrap_or_else(|| no_paths());
@@ -4493,7 +4488,8 @@ mod test {
 			vector_item_from_bezpath(ellipse_bezpath(DVec2::splat(-50.), DVec2::splat(50.))),
 			Item::new_from_element(10. * std::f64::consts::SQRT_2),
 			Item::new_from_element(0),
-		);
+		)
+		.expect("the separation should fit the circle");
 		let positions = poisson_points.element().anchor_positions(item_paths(&poisson_points));
 		assert!((20..=40).contains(&positions.len()), "actual len {}", positions.len());
 		for point in positions {
@@ -5193,14 +5189,128 @@ mod test {
 
 	#[test]
 	fn scatter_points_skips_an_infinite_subpath() {
-		let mut bezpath = ellipse_bezpath(DVec2::splat(-50.), DVec2::splat(50.));
+		let ellipse = || ellipse_bezpath(DVec2::splat(-50.), DVec2::splat(50.));
+		let mut bezpath = ellipse();
 		bezpath.move_to((0., 0.));
 		bezpath.line_to((f64::INFINITY, 0.));
 		bezpath.line_to((0., 10.));
 		bezpath.close_path();
 
-		let scattered = super::scatter_points((), vector_item_from_bezpath(bezpath), item(10.), item(0));
-		assert!(scattered.element().point_count() > 0);
+		let points = scattered_points(bezpath, 10., 0);
+		assert!(!points.is_empty());
+		assert_eq!(points, scattered_points(ellipse(), 10., 0));
+	}
+
+	#[test]
+	fn scatter_points_samples_each_vector_in_graphic_content() {
+		let shapes = [ellipse_bezpath(DVec2::splat(-50.), DVec2::splat(50.)), ellipse_bezpath(DVec2::new(200., -40.), DVec2::new(300., 40.))];
+		let vectors: List<Vector> = shapes.iter().cloned().map(vector_item_from_bezpath).collect();
+		let scattered = super::scatter_points((), Item::new_from_element(Graphic::VectorList(vectors)), item(10.), item(0)).expect("the shapes should scatter");
+
+		let Graphic::VectorList(vectors) = scattered.element() else {
+			panic!("the content should stay a vector list")
+		};
+		assert_eq!(vectors.len(), shapes.len());
+		for (vector, shape) in vectors.iter_element_values().zip(shapes) {
+			let alone: Vec<_> = scattered_points(shape, 10., 0).into_iter().map(|(position, _)| position).collect();
+			assert_eq!(vector.0.iter_element_values().copied().collect::<Vec<_>>(), alone);
+		}
+	}
+
+	#[test]
+	fn scatter_points_on_empty_content_gives_no_points() {
+		let scattered = super::scatter_points((), vector_item_from_bezpath(BezPath::new()), item(10.), item(0)).expect("empty content should scatter nothing");
+		assert_eq!(scattered.element().point_count(), 0);
+	}
+
+	fn scattered_points(bezpath: BezPath, separation: f64, seed: i64) -> Vec<(DVec2, PointId)> {
+		let scattered = super::scatter_points((), vector_item_from_bezpath(bezpath), item(separation), item(seed)).expect("the separation should fit the shape");
+		let points = &scattered.element().0;
+		points.iter_element_values().copied().zip(points.iter_attribute_values::<PointId>(ATTR_ID).unwrap().copied()).collect()
+	}
+
+	#[test]
+	fn scatter_points_changes_only_points_near_an_edit() {
+		// A square with a vertex partway down its right side, which the edit pushes outward
+		let pentagon = |bulge: f64| {
+			let mut bezpath = BezPath::new();
+			bezpath.move_to((0., 0.));
+			bezpath.line_to((400., 0.));
+			bezpath.line_to((400. + bulge, 200.));
+			bezpath.line_to((400., 400.));
+			bezpath.line_to((0., 400.));
+			bezpath.close_path();
+			scattered_points(bezpath, 10., 0)
+		};
+		let (before, after) = (pentagon(0.), pentagon(40.));
+
+		// Points over ten separations from the edit keep their positions and IDs, while the bulge gains points of its own
+		let far_from_edit = |points: &[(DVec2, PointId)]| points.iter().copied().filter(|(position, _)| position.x < 300.).collect::<Vec<_>>();
+		assert_eq!(far_from_edit(&before), far_from_edit(&after));
+		assert!(after.iter().any(|(position, _)| position.x > 405.));
+
+		let unchanged = before.iter().filter(|point| after.contains(point)).count();
+		assert!(unchanged as f64 > before.len() as f64 * 0.95, "only {unchanged} of {} points are unchanged", before.len());
+	}
+
+	#[test]
+	fn scatter_points_ignores_distant_geometry() {
+		let circle = || ellipse_bezpath(DVec2::splat(-50.), DVec2::splat(50.));
+		let alone = scattered_points(circle(), 7., 3);
+
+		// Distant shapes on opposite sides, plus a frame around the circle that shares its grid while staying too far away to affect its points
+		let mut with_distant_shapes = circle();
+		with_distant_shapes.extend(ellipse_bezpath(DVec2::new(500., -900.), DVec2::new(700., -600.)));
+		with_distant_shapes.extend(ellipse_bezpath(DVec2::new(-800., 300.), DVec2::new(-600., 700.)));
+		with_distant_shapes.extend(Rect::new(-400., -400., 400., 400.).to_path(DEFAULT_ACCURACY));
+		with_distant_shapes.extend(Rect::new(-200., -200., 200., 200.).to_path(DEFAULT_ACCURACY).reverse_subpaths());
+		let with_distant_shapes = scattered_points(with_distant_shapes, 7., 3);
+		let near_first_circle: Vec<_> = with_distant_shapes.iter().copied().filter(|(position, _)| position.length() < 60.).collect();
+
+		assert_eq!(alone, near_first_circle);
+		assert!(with_distant_shapes.len() > alone.len() * 2, "the distant shapes should get points of their own");
+		assert!(
+			with_distant_shapes.iter().any(|(position, _)| position.x.abs().max(position.y.abs()) > 200.),
+			"the frame should get points of its own"
+		);
+	}
+
+	#[test]
+	fn scatter_points_keeps_its_separation_across_overlapping_subpaths() {
+		let mut bezpath = ellipse_bezpath(DVec2::splat(-50.), DVec2::splat(50.));
+		bezpath.extend(ellipse_bezpath(DVec2::new(-20., -50.), DVec2::new(80., 50.)));
+		let points = scattered_points(bezpath, 10., 0);
+		assert!(points.iter().any(|(position, _)| position.x > 55.), "the second ellipse should get points of its own");
+
+		for (i, (a, _)) in points.iter().enumerate() {
+			for (b, _) in &points[i + 1..] {
+				assert!(a.distance(*b) > 10. * (1. - 1e-9), "{a} and {b} are closer than the separation");
+			}
+		}
+	}
+
+	#[test]
+	fn scatter_points_reports_a_separation_too_small_for_the_shape() {
+		let circle = |center: DVec2, radius: f64| vector_item_from_bezpath(ellipse_bezpath(center - radius, center + radius));
+		let scatter = |content, separation| super::scatter_points((), content, item(separation), item(0));
+
+		assert!(matches!(scatter(circle(DVec2::ZERO, 100.), 0.15), Err(PoissonDiskError::SeparationTooSmall { .. })));
+		assert!(matches!(scatter(circle(DVec2::ZERO, 100.), 0.01), Err(PoissonDiskError::ExtentTooLarge)));
+		assert!(matches!(scatter(circle(DVec2::new(1e10, 0.), 10.), 1.), Err(PoissonDiskError::TooFarFromOrigin)));
+
+		let scattered = scatter(circle(DVec2::ZERO, 100.), 1.).expect("a 1 px separation should fit a 200 px circle");
+		assert!(scattered.element().point_count() > 10_000);
+	}
+
+	#[test]
+	fn scatter_points_samples_small_shapes_spread_far_apart() {
+		// The empty space between the shapes doesn't count toward the limit on points
+		let mut bezpath = ellipse_bezpath(DVec2::splat(-10.), DVec2::splat(10.));
+		bezpath.extend(ellipse_bezpath(DVec2::splat(4990.), DVec2::splat(5010.)));
+		let points = scattered_points(bezpath, 1., 0);
+
+		assert!(points.iter().any(|(position, _)| position.length() < 10.));
+		assert!(points.iter().any(|(position, _)| position.distance(DVec2::splat(5000.)) < 10.));
 	}
 
 	// The axis a collapsed transform keeps is too long to square, but still gives the perpendicular one a direction

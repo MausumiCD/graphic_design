@@ -6,7 +6,6 @@
 	import FloatingMenu from "/src/components/layout/FloatingMenu.svelte";
 	import LayoutCol from "/src/components/layout/LayoutCol.svelte";
 	import NodeGraphWire from "/src/components/views/NodeGraphWire.svelte";
-	import RemoteCursor from "/src/components/views/RemoteCursor.svelte";
 	import ThumbnailCanvas from "/src/components/views/ThumbnailCanvas.svelte";
 	import ThumbnailImage from "/src/components/views/ThumbnailImage.svelte";
 	import IconButton from "/src/components/widgets/buttons/IconButton.svelte";
@@ -34,7 +33,6 @@
 	const nodeGraphWires = nodeGraph.wiresStore;
 	const wireInsertionPreview = nodeGraph.wireInsertionPreviewStore;
 	const nodeGlideOffsets = nodeGraph.glideOffsetsStore;
-	const remoteCursors = nodeGraph.remoteCursorsStore;
 	const documentState = getContext<DocumentStore>("document");
 	const subscriptions = getContext<SubscriptionsRouter>("subscriptions");
 
@@ -540,30 +538,6 @@
 		</div>
 	{/if}
 
-	<!-- Click target debug visualizations -->
-	{#if $nodeGraph.clickTargets}
-		<div class="click-targets" style:transform-origin="0 0" style:transform={`translate(${$nodeGraphTransform.x}px, ${$nodeGraphTransform.y}px) scale(${$nodeGraphTransform.scale})`}>
-			<svg>
-				{#each $nodeGraph.clickTargets.nodeClickTargets as pathString}
-					<path class="node" d={pathString} />
-				{/each}
-				{#each $nodeGraph.clickTargets.layerClickTargets as pathString}
-					<path class="layer" d={pathString} />
-				{/each}
-				{#each $nodeGraph.clickTargets.connectorClickTargets as pathString}
-					<path class="connector" d={pathString} />
-				{/each}
-				{#each $nodeGraph.clickTargets.iconClickTargets as pathString}
-					<path class="visibility" d={pathString} />
-				{/each}
-				<path class="all-nodes-bounding-box" d={$nodeGraph.clickTargets.allNodesBoundingBox} />
-				{#each $nodeGraph.clickTargets.importExportNames as pathString}
-					<path class="import-export-name" d={pathString} />
-				{/each}
-			</svg>
-		</div>
-	{/if}
-
 	<!-- Thick vertical layer connection wires -->
 	<div class="wires" style:transform-origin="0 0" style:transform={`translate(${$nodeGraphTransform.x}px, ${$nodeGraphTransform.y}px) scale(${$nodeGraphTransform.scale})`}>
 		<svg>
@@ -623,13 +597,15 @@
 								class="import-text"
 								data-tooltip-label={frontendOutput.name}
 								data-tooltip-description={frontendOutput.description}
-								on:dblclick={() => startEditingName({ kind: "Import", index }, frontendOutput.name)}
+								on:dblclick={() => {
+									if (!$nodeGraph.readOnly) startEditingName({ kind: "Import", index }, frontendOutput.name);
+								}}
 							>
 								{frontendOutput.name}
 							</p>
 						{/if}
 					</div>
-				{:else if $nodeGraphImportsExports.addImportExport}
+				{:else if $nodeGraphImportsExports.addImportExport && !$nodeGraph.readOnly}
 					<svg
 						xmlns="http://www.w3.org/2000/svg"
 						viewBox="0 0 8 8"
@@ -693,14 +669,14 @@
 								data-tooltip-label={frontendInput.name}
 								data-tooltip-description={frontendInput.description}
 								on:dblclick={() => {
-									if ($nodeGraphImportsExports?.addImportExport) startEditingName({ kind: "Export", index }, frontendInput.name);
+									if ($nodeGraphImportsExports?.addImportExport && !$nodeGraph.readOnly) startEditingName({ kind: "Export", index }, frontendInput.name);
 								}}
 							>
 								{frontendInput.name}
 							</p>
 						{/if}
 					</div>
-				{:else if $nodeGraphImportsExports.addImportExport}
+				{:else if $nodeGraphImportsExports.addImportExport && !$nodeGraph.readOnly}
 					<svg
 						xmlns="http://www.w3.org/2000/svg"
 						viewBox="0 0 8 8"
@@ -719,7 +695,7 @@
 			{/each}
 
 			<!-- Connectors for adding an import or export, an extra grid cell below the last so they aren't mistaken for unnamed ones -->
-			{#if $nodeGraphImportsExports.addImportExport}
+			{#if $nodeGraphImportsExports.addImportExport && !$nodeGraph.readOnly}
 				<svg
 					xmlns="http://www.w3.org/2000/svg"
 					viewBox="0 0 8 8"
@@ -916,8 +892,9 @@
 							size={24}
 							icon="PadlockLocked"
 							hoverIcon="PadlockUnlocked"
+							disabled={$nodeGraph.readOnly}
 							action={() => {
-								/* Button is purely visual, clicking is handled in NodeGraphMessage::PointerDown */
+								/* Button is purely visual, clicking is handled in NodeGraphMessage::PointerUp */
 							}}
 							tooltipLabel="Unlock"
 						/>
@@ -928,8 +905,9 @@
 						size={24}
 						icon={node.visible ? "EyeVisible" : "EyeHidden"}
 						hoverIcon={node.visible ? "EyeHide" : "EyeShow"}
+						disabled={$nodeGraph.readOnly}
 						action={() => {
-							/* Button is purely visual, clicking is handled in NodeGraphMessage::PointerDown */
+							/* Button is purely visual, clicking is handled in NodeGraphMessage::PointerUp */
 						}}
 						tooltipLabel={node.visible ? "Hide" : "Show"}
 					/>
@@ -1135,10 +1113,6 @@
 	</div>
 </div>
 
-{#each $remoteCursors as cursor}
-	<RemoteCursor {cursor} />
-{/each}
-
 <!-- Box selection widget -->
 {#if $nodeGraph.box}
 	<div
@@ -1309,46 +1283,6 @@
 							}
 						}
 					}
-				}
-			}
-		}
-
-		.click-targets {
-			position: absolute;
-			pointer-events: none;
-			width: 100%;
-			height: 100%;
-			z-index: 10;
-
-			svg {
-				overflow: visible;
-				width: 100%;
-				height: 100%;
-				stroke-width: 1;
-				fill: none;
-
-				.layer {
-					stroke: yellow;
-				}
-
-				.node {
-					stroke: blue;
-				}
-
-				.connector {
-					stroke: green;
-				}
-
-				.visibility {
-					stroke: red;
-				}
-
-				.all-nodes-bounding-box {
-					stroke: purple;
-				}
-
-				.import-export-name {
-					stroke: orange;
 				}
 			}
 		}

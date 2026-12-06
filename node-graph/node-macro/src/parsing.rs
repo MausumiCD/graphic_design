@@ -54,6 +54,15 @@ pub(crate) struct NodeFlags {
 	pub(crate) no_partial: bool,
 	/// Set on the `Destructure` derive's generated extractor nodes, which take the struct rather than an `Item` or `List`. Not parsed from source.
 	pub(crate) destructure_extractor: bool,
+	/// Whether type resolution may insert this node on an edge, and how it changes the wire.
+	pub(crate) adapter: Option<AdapterKind>,
+}
+
+/// Mirrors `core_types::registry::AdapterKind`, which this proc-macro crate cannot depend on.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AdapterKind {
+	Conversion,
+	Rank,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -557,6 +566,25 @@ impl Parse for NodeFnAttributes {
 				// Example usage:
 				// #[node_macro::node(..., forwards_input, ...)]
 				"forwards_input" => set_flag(&mut flags.forwards_input, meta, "forwards_input")?,
+				// Marks the node as an adapter that type resolution may insert on an edge, either converting the wire's element type or changing its rank.
+				//
+				// Example usage:
+				// #[node_macro::node(..., adapter(conversion), ...)]
+				// #[node_macro::node(..., adapter(rank), ...)]
+				"adapter" => {
+					let meta = meta.require_list()?;
+					if flags.adapter.is_some() {
+						return Err(Error::new_spanned(meta, "Multiple 'adapter' attributes are not allowed"));
+					}
+					let kind: Ident = meta
+						.parse_args()
+						.map_err(|_| Error::new_spanned(meta, "Expected 'conversion' or 'rank' for 'adapter', e.g., adapter(rank)"))?;
+					flags.adapter = Some(match kind.to_string().as_str() {
+						"conversion" => AdapterKind::Conversion,
+						"rank" => AdapterKind::Rank,
+						_ => return Err(Error::new_spanned(kind, "Expected 'conversion' or 'rank' for 'adapter', e.g., adapter(rank)")),
+					});
+				}
 				// Instructs the preprocessor to make this node available as a scope.
 				// Other nodes can then access it with `#[scope(node::IDENTIFIER)]`.
 				//
@@ -604,7 +632,7 @@ impl Parse for NodeFnAttributes {
 						indoc!(
 							r#"
 							Unsupported attribute in `node`.
-							Supported attributes are 'category', 'name', 'icon', 'path', 'skip_impl', 'inspector', 'cfg', 'memoize', 'footprint_invariant', 'forwards_input', 'inject_scope', 'placeholder', 'no_partial', and 'version'.
+							Supported attributes are 'category', 'name', 'icon', 'path', 'skip_impl', 'inspector', 'cfg', 'memoize', 'footprint_invariant', 'forwards_input', 'adapter', 'inject_scope', 'placeholder', 'no_partial', and 'version'.
 							Example usage:
 							#[node_macro::node(..., name("Test Node"), ...)]
 							"#
@@ -854,6 +882,23 @@ fn parse_field(pat_ident: PatIdent, ty: Type, attrs: &[Attribute]) -> syn::Resul
 		.transpose()?
 		.unwrap_or_default();
 
+	// The `#[slider]` marker puts a slider beside the number input, which `#[slider(wrap)]` makes wrap a typed number past its ends back into them
+	let slider = extract_attribute(attrs, "slider");
+	let widget_override = match slider {
+		None => widget_override,
+		Some(attr) if !matches!(widget_override, ParsedWidgetOverride::None) => {
+			return Err(Error::new_spanned(attr, format!("Argument '{ident}' can't take both `slider` and `widget`")));
+		}
+		Some(attr) => {
+			let name = match &attr.meta {
+				Meta::Path(_) => "slider",
+				Meta::List(_) if attr.parse_args::<Ident>().is_ok_and(|mode| mode == "wrap") => "wrapping_slider",
+				_ => return Err(Error::new_spanned(attr, format!("Invalid `slider` value for argument '{ident}', which takes nothing or `wrap`"))),
+			};
+			ParsedWidgetOverride::Custom(LitStr::new(name, attr.span()))
+		}
+	};
+
 	let exposed = extract_attribute(attrs, "expose").is_some();
 
 	// The `#[constant]` marker makes the compiler reject inputs not fed by a value known at compile time
@@ -942,7 +987,16 @@ fn parse_field(pat_ident: PatIdent, ty: Type, attrs: &[Attribute]) -> syn::Resul
 	let number_hard_max = number_hard_bounds.as_ref().and_then(|range| range.end.clone());
 
 	// The `#[range]` marker selects the slider widget; its extent is derived from the soft (then hard) bounds.
-	let number_mode_range = extract_attribute(attrs, "range").is_some();
+	let number_mode_range = extract_attribute(attrs, "range").is_some() || slider.is_some();
+
+	// A wrapping slider's period is its soft range
+	let wraps = matches!(&widget_override, ParsedWidgetOverride::Custom(name) if name.value() == "wrapping_slider");
+	if let Some(attr) = slider.filter(|_| wraps && (number_soft_min.is_none() || number_soft_max.is_none())) {
+		return Err(Error::new_spanned(
+			attr,
+			format!("`slider(wrap)` on argument '{ident}' needs #[soft] bounds at both ends, which set its period"),
+		));
+	}
 
 	let unit = extract_attribute(attrs, "unit")
 		.map(|attr| attr.parse_args::<LitStr>().map_err(|_e| Error::new_spanned(attr, "Expected a unit type as string".to_string())))

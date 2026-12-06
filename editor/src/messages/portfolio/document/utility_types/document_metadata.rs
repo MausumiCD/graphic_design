@@ -53,6 +53,8 @@ pub struct DocumentMetadata {
 	pub layer_appearance_attributes: HashMap<LayerNodeIdentifier, Arc<Appearance>>,
 	/// How far each layer's effects paint past its content, in document pixels, for the layers with effects.
 	pub layer_effects_reach: HashMap<LayerNodeIdentifier, f64>,
+	/// The bounding box of the frames that each layer's effects paint anywhere in, in document pixels, for the layers with such effects.
+	pub layer_effects_frames: HashMap<LayerNodeIdentifier, [DVec2; 2]>,
 	/// Transform from document space to viewport space.
 	pub document_to_viewport: DAffine2,
 	/// The transform from document space to viewport space that the latest render was made with, which is the one `upstream_footprints` include.
@@ -112,15 +114,7 @@ impl DocumentMetadata {
 	}
 
 	pub fn transform_to_viewport(&self, layer: LayerNodeIdentifier) -> DAffine2 {
-		// We're not allowed to convert the root parent to a node id
-		if layer == LayerNodeIdentifier::ROOT_PARENT {
-			return self.document_to_viewport;
-		}
-
-		let footprint = self.upstream_footprints.get(&layer.to_node()).map(|footprint| footprint.transform).unwrap_or(self.document_to_viewport);
-		let local_transform = self.local_transforms.get(&layer.to_node()).copied().unwrap_or_default();
-
-		footprint * local_transform
+		self.transform_to_viewport_including_local(layer, true)
 	}
 
 	pub fn transform_to_viewport_if_feeds(&self, layer: LayerNodeIdentifier, network_interface: &NodeNetworkInterface) -> DAffine2 {
@@ -129,9 +123,25 @@ impl DocumentMetadata {
 			return self.document_to_viewport;
 		}
 
-		let footprint = self.upstream_footprints.get(&layer.to_node()).map(|footprint| footprint.transform).unwrap_or(self.document_to_viewport);
+		self.transform_to_viewport_including_local(layer, self.local_transform_feeds(layer, network_interface))
+	}
 
-		let mut use_local = true;
+	/// The layer's footprint transform to the viewport, followed by its local transform if `include_local` is set.
+	pub fn transform_to_viewport_including_local(&self, layer: LayerNodeIdentifier, include_local: bool) -> DAffine2 {
+		// We're not allowed to convert the root parent to a node id
+		if layer == LayerNodeIdentifier::ROOT_PARENT {
+			return self.document_to_viewport;
+		}
+
+		let footprint = self.upstream_footprints.get(&layer.to_node()).map(|footprint| footprint.transform).unwrap_or(self.document_to_viewport);
+		let local_transform = include_local.then(|| self.local_transforms.get(&layer.to_node()).copied()).flatten().unwrap_or_default();
+
+		footprint * local_transform
+	}
+
+	/// Whether the layer's local transform applies to the vector edited by its upstream Path node.
+	/// It doesn't if the layer's first element comes from a node that isn't upstream of the Path node.
+	pub fn local_transform_feeds(&self, layer: LayerNodeIdentifier, network_interface: &NodeNetworkInterface) -> bool {
 		let graph_layer = graph_modification_utils::NodeGraphLayer::new(layer, network_interface);
 		let identifier = DefinitionIdentifier::ProtoNode(graphene_std::vector::path::IDENTIFIER);
 		if let Some(path_node) = graph_layer.upstream_visible_node_id_from_name_in_layer(&identifier)
@@ -140,12 +150,10 @@ impl DocumentMetadata {
 				.upstream_flow_back_from_nodes(vec![path_node], &[], FlowType::HorizontalFlow)
 				.any(|upstream| Some(upstream) == source)
 		{
-			use_local = false;
-			info!("Local transform is invalid. Using the identity for the local transform instead.");
+			return false;
 		}
-		let local_transform = use_local.then(|| self.local_transforms.get(&layer.to_node()).copied()).flatten().unwrap_or_default();
 
-		footprint * local_transform
+		true
 	}
 
 	pub fn transform_to_document_if_feeds(&self, layer: LayerNodeIdentifier, network_interface: &NodeNetworkInterface) -> DAffine2 {
@@ -188,6 +196,15 @@ impl DocumentMetadata {
 		});
 
 		footprint * transform
+	}
+
+	/// The first of the layer and its descendants that has a local transform, or the layer itself if none has one.
+	/// Overlays around a group without a local transform follow the movement of this layer.
+	pub fn layer_to_follow(&self, layer: LayerNodeIdentifier) -> LayerNodeIdentifier {
+		std::iter::once(layer)
+			.chain(layer.descendants(self))
+			.find(|layer| self.local_transforms.contains_key(&layer.to_node()))
+			.unwrap_or(layer)
 	}
 
 	pub fn upstream_transform(&self, node_id: NodeId) -> DAffine2 {
@@ -349,7 +366,7 @@ impl DocumentMetadata {
 	}
 
 	/// Get the bounding box of the specified layer in document space, expanded to include the actual rendered
-	/// stroke geometry when the layer is a vector with a stroke style, and how far its effects paint past it. Only the first item of a
+	/// stroke geometry when the layer is a vector with a stroke style, the frames its effects paint anywhere in, and how far they paint past it. Only the first item of a
 	/// layer's vector data is recorded, so the others count through the click-target-based bounds, without their strokes.
 	pub fn bounding_box_document_with_stroke_and_effects(&self, layer: LayerNodeIdentifier) -> Option<[DVec2; 2]> {
 		let stroked = self.layer_vector_data.get(&layer).and_then(|item| {
@@ -357,7 +374,8 @@ impl DocumentMetadata {
 			let paths = paths_from_item_attributes(item.as_ref()).unwrap_or_else(|| no_paths());
 			item.element().stroke_inclusive_bounding_box_with_transform(paths, self.transform_to_document(layer), stroke.as_ref())
 		});
-		let [min, max] = [stroked, self.bounding_box_document(layer)].into_iter().flatten().reduce(Quad::combine_bounds)?;
+		let frames = self.layer_effects_frames.get(&layer).copied();
+		let [min, max] = [stroked, self.bounding_box_document(layer), frames].into_iter().flatten().reduce(Quad::combine_bounds)?;
 
 		let reach = self.layer_effects_reach.get(&layer).copied().unwrap_or_default();
 		Some([min - reach, max + reach])
@@ -734,6 +752,25 @@ mod tests {
 
 		let [min, max] = metadata.bounding_box_document_with_stroke_and_effects(layer).unwrap();
 		assert_eq!((min.x, max.x), (0., 110.));
+	}
+
+	#[test]
+	fn bounds_with_effects_hold_the_frames_the_effects_paint_in() {
+		let layer = LayerNodeIdentifier::new_unchecked(NodeId(3));
+		let mut square = BezPath::new();
+		square.move_to((-30., -30.));
+		square.line_to((30., -30.));
+		square.line_to((30., 30.));
+		square.line_to((-30., 30.));
+		square.close_path();
+
+		// A layer 30 across each way from its middle, with effects painting anywhere in a frame reaching 40 from it, and 2 past that
+		let mut metadata = DocumentMetadata::default();
+		metadata.click_targets.insert(layer, vec![Arc::new(ClickTarget::new_with_path(square, 0.))]);
+		metadata.layer_effects_frames.insert(layer, [DVec2::splat(-40.), DVec2::splat(40.)]);
+		metadata.layer_effects_reach.insert(layer, 2.);
+
+		assert_eq!(metadata.bounding_box_document_with_stroke_and_effects(layer), Some([DVec2::splat(-42.), DVec2::splat(42.)]));
 	}
 
 	#[test]

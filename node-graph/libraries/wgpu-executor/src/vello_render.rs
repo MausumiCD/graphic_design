@@ -1,9 +1,14 @@
+use crate::WgpuExecutor;
+use crate::vello_adjustments::adjustment_run_hash;
 use crate::vello_effects::{EffectPasses, EffectTextures};
+use crate::vello_generators::GeneratorPasses;
+use core_types::blending::BlendMode;
 use glam::{DAffine2, UVec2};
-use graphic_types::Effects;
+use graphic_types::effect_layers::EffectLayers;
 use graphic_types::effects::EffectCapture;
-use raster_types::WeakCPU;
-use rendering::vello_scene_builder::{EffectsRenderer, SceneImage, VelloSceneBuilder, image_downscale_factor, image_texture_size};
+use graphic_types::raster_types::{CPU, Image, Raster, Texture, TextureWeakRef, WeakCPU};
+use graphic_types::{Adjustment, Effects};
+use rendering::vello_scene_builder::{EffectsRenderer, GeneratorTile, SceneImage, VelloSceneBuilder, image_downscale_factor, image_texture_size};
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 use vello_gpu::kurbo::Affine;
@@ -14,11 +19,12 @@ use vello_gpu::{
 };
 use wgpu_sync::Queue;
 
-/// The format of the textures Vello GPU renders into, of the image textures it samples, and of the textures handed back.
-const TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// The format of the textures Vello GPU renders the canvas into, of the image textures it samples, and of the textures handed back.
+pub(crate) const TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
-/// How many renders a GPU texture's premultiplied copy survives without being drawn before it is freed.
-const UNUSED_IMAGE_RENDER_LIMIT: u64 = 60;
+/// Formats for content processed further, by effects or by blending from a layer, of which the first the GPU supports is used so steep changes don't bring out 8-bit banding.
+/// 16-bit unorm comes first for holding every 8-bit level exactly, unlike half floats.
+const PRECISE_FORMATS: &[wgpu::TextureFormat] = &[wgpu::TextureFormat::Rgba16Unorm, wgpu::TextureFormat::Rgba16Float];
 
 /// How many times a render with too much content for Vello GPU is halved, reaching areas 1/4096 the size of the original.
 const MAX_SPLIT_DEPTH: u32 = 12;
@@ -33,6 +39,9 @@ pub(crate) struct VelloRenderer {
 	gpu: Mutex<(Renderer, Resources)>,
 	alpha_conversion: AlphaConversion,
 	effect_passes: EffectPasses,
+	generator_passes: GeneratorPasses,
+	/// The format of content rendered for its effects and of the layers Vello GPU draws in, one of [`PRECISE_FORMATS`] or else [`TEXTURE_FORMAT`].
+	precise_format: wgpu::TextureFormat,
 }
 
 /// A stream of frames rendered through the shared Vello renderer, such as the document or the overlays, keeping what its frames reuse.
@@ -40,8 +49,6 @@ pub(crate) struct VelloRenderer {
 pub struct VelloCanvas {
 	/// Scenes to draw into, one for each depth of effects groups nested in a render, reused between renders to keep their allocations.
 	spare_scenes: Vec<vello_gpu::Scene>,
-	/// The premultiplied texture Vello GPU renders into before conversion to straight alpha, kept while the render size stays the same.
-	premultiplied_target: Option<wgpu::Texture>,
 	images: ImageTextures,
 	effect_textures: EffectTextures,
 }
@@ -57,8 +64,7 @@ enum TargetAlpha {
 struct RenderContext<'a> {
 	renderer: &'a VelloRenderer,
 	canvas: &'a mut VelloCanvas,
-	device: &'a wgpu::Device,
-	queue: &'a Queue,
+	executor: &'a WgpuExecutor,
 }
 
 impl VelloRenderer {
@@ -69,29 +75,48 @@ impl VelloRenderer {
 			height: 1,
 		};
 
-		let settings = RenderSettings::default().with_memory_settings(MemorySettings {
-			layers_config: LayersConfig {
-				max_texture_size: SizeU16::new(MAX_LAYER_RENDER_SIZE as u16),
+		// Rendering into, blending, sampling with filtering, and copying are what the format needs, which the device allows beyond
+		// the guarantees for the format only with adapter-specific format features enabled
+		let device_features = device.features();
+		let usages = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
+		let precise_format = (PRECISE_FORMATS.iter().copied())
+			.find(|format| {
+				let format_features = match device_features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) {
+					true => adapter.get_texture_format_features(*format),
+					false => format.guaranteed_format_features(device_features),
+				};
+				device_features.contains(format.required_features())
+					&& format_features.allowed_usages.contains(usages)
+					&& format_features.flags.contains(wgpu::TextureFormatFeatureFlags::BLENDABLE | wgpu::TextureFormatFeatureFlags::FILTERABLE)
+			})
+			.unwrap_or(TEXTURE_FORMAT);
+
+		let settings = RenderSettings::default()
+			.with_memory_settings(MemorySettings {
+				layers_config: LayersConfig {
+					max_texture_size: SizeU16::new(MAX_LAYER_RENDER_SIZE as u16),
+					..Default::default()
+				},
 				..Default::default()
-			},
-			..Default::default()
-		});
+			})
+			.with_additional_target_formats([precise_format])
+			.with_layer_format(precise_format);
 
 		Self {
 			gpu: Mutex::new(Renderer::new_with(device, &render_target_config, settings)),
 			alpha_conversion: AlphaConversion::new(device),
 			effect_passes: EffectPasses::new(device, adapter),
+			generator_passes: GeneratorPasses::default(),
+			precise_format,
 		}
 	}
 
 	/// Renders the scene `draw` draws on `canvas`, with its content placed by `view`, into `target` (an `Rgba8Unorm` texture of `size` with straight alpha).
 	/// A render with more content than Vello GPU can hold calls `draw` again for each part it splits into.
-	#[expect(clippy::too_many_arguments)]
 	pub(crate) fn render(
 		&self,
+		executor: &WgpuExecutor,
 		canvas: &mut VelloCanvas,
-		device: &wgpu::Device,
-		queue: &Queue,
 		draw: &mut dyn FnMut(&mut VelloSceneBuilder),
 		view: Affine,
 		size: UVec2,
@@ -102,12 +127,7 @@ impl VelloRenderer {
 		}
 
 		canvas.images.render_count += 1;
-		let mut context = RenderContext {
-			renderer: self,
-			canvas,
-			device,
-			queue,
-		};
+		let mut context = RenderContext { renderer: self, canvas, executor };
 		context.render_area(draw, view, size, target, TargetAlpha::Straight);
 		canvas.images.free_unused();
 		canvas.effect_textures.finish_render();
@@ -117,22 +137,27 @@ impl VelloRenderer {
 
 	/// Renders a `scene` drawn beforehand on `canvas` into `target` (an `Rgba8Unorm` texture of the scene's size with straight alpha).
 	/// Unlike [`Self::render`], it can't split the scene, so one with more content than Vello GPU can hold renders transparent.
-	pub(crate) fn render_scene(&self, canvas: &mut VelloCanvas, device: &wgpu::Device, queue: &Queue, scene: VelloSceneBuilder, target: &wgpu::Texture) {
+	pub(crate) fn render_scene(&self, executor: &WgpuExecutor, canvas: &mut VelloCanvas, scene: VelloSceneBuilder, target: &wgpu::Texture) {
 		canvas.images.render_count += 1;
 		let max_texture_size = scene.max_texture_size();
-		let mut context = RenderContext {
-			renderer: self,
-			canvas,
-			device,
-			queue,
-		};
+		let mut context = RenderContext { renderer: self, canvas, executor };
 		let (scene, images) = scene.finish();
-		if let Err(error) = context.submit(&scene, images, max_texture_size, target, TargetAlpha::Straight) {
+		if let Err(error) = context.submit(&scene, images, max_texture_size, target, TargetAlpha::Straight, true) {
 			log::error!("Vello GPU failed to render: {error}");
-			clear(device, queue, target);
+			clear(&executor.context().device, &executor.context().queue, target);
 		}
 		canvas.images.free_unused();
 		canvas.effect_textures.finish_render();
+	}
+}
+
+impl<'a> RenderContext<'a> {
+	fn device(&self) -> &'a wgpu::Device {
+		&self.executor.context().device
+	}
+
+	fn queue(&self) -> &'a Queue {
+		&self.executor.context().queue
 	}
 }
 
@@ -147,7 +172,7 @@ impl RenderContext<'_> {
 	/// Renders each half of the area of `target`, a texture of `size`, after rendering it whole failed with `error`, splitting again each half that still holds too much.
 	#[expect(clippy::too_many_arguments)]
 	fn render_halves(&mut self, draw: &mut dyn FnMut(&mut VelloSceneBuilder), view: Affine, size: UVec2, target: &wgpu::Texture, target_alpha: TargetAlpha, error: RenderError, split_depth: u32) {
-		let (device, queue) = (self.device, self.queue);
+		let (device, queue) = (self.device(), self.queue());
 
 		// Each half covers less of the scene, so it has less content and smaller layers to hold
 		let too_much_to_hold = matches!(
@@ -168,13 +193,9 @@ impl RenderContext<'_> {
 			let top = size.y / 2;
 			[(UVec2::ZERO, UVec2::new(size.x, top)), (UVec2::new(0, top), UVec2::new(size.x, size.y - top))]
 		};
+		let executor = self.executor;
 		let halves = halves.map(|(offset, half_size)| {
-			let half_target = create_texture(
-				device,
-				"vello_gpu_split_target",
-				half_size,
-				wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
-			);
+			let half_target = executor.request_texture_with_format(half_size, target.format());
 			let half_view = Affine::translate((-(offset.x as f64), -(offset.y as f64))) * view;
 			let rendered = self.render_once(draw, half_view, half_size, &half_target, target_alpha);
 			(offset, half_size, half_view, half_target, rendered)
@@ -218,58 +239,131 @@ impl RenderContext<'_> {
 
 	/// Renders the scene `draw` draws into `target`, a texture of `size`, in a single Vello GPU render.
 	fn render_once(&mut self, draw: &mut dyn FnMut(&mut VelloSceneBuilder), view: Affine, size: UVec2, target: &wgpu::Texture, target_alpha: TargetAlpha) -> Result<(), RenderError> {
-		let (width, height) = (size.x as u16, size.y as u16);
-		let max_texture_size = self.device.limits().max_texture_dimension_2d;
+		let max_texture_size = self.device().limits().max_texture_dimension_2d;
+		let max_size = max_texture_size.min(u16::MAX as u32);
+		let (mut scene, mut images, apron) = self.draw_scene(draw, view, size, max_texture_size, largest_apron(size, max_size));
 
-		// Draw the scene for this render's size and placement, which renders its effects groups as they're drawn
-		let mut scene = self.canvas.spare_scenes.pop().unwrap_or_else(|| vello_gpu::Scene::new(width, height));
-		scene.reset_and_resize(width, height);
-		let mut builder = VelloSceneBuilder::from_vello(scene, view, max_texture_size).with_effects_renderer(self);
-		draw(&mut builder);
-		let (scene, images) = builder.finish();
+		// Content reading what lies beneath it past the scene's edges stops its drawing for one grown by as much, of which the target takes the middle
+		if let Some(apron) = apron
+			&& let Some(grown_size) = grown_render_size(size, apron, max_size)
+		{
+			self.discard_scene(scene, images);
+			let grown_view = Affine::translate((apron as f64, apron as f64)) * view;
+			let (scene, images, _) = self.draw_scene(draw, grown_view, grown_size, max_texture_size, 0);
 
-		let rendered = self.submit(&scene, images, max_texture_size, target, target_alpha);
+			let grown_target = self.executor.request_texture_with_format(grown_size, target.format());
+			let rendered = self.submit(&scene, images, max_texture_size, &grown_target, target_alpha, true);
+			self.canvas.spare_scenes.push(scene);
+
+			let mut encoder = self.device().create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("vello_gpu_grown_copy") });
+			encoder.copy_texture_to_texture(
+				wgpu::TexelCopyTextureInfo {
+					origin: wgpu::Origin3d { x: apron, y: apron, z: 0 },
+					..grown_target.as_image_copy()
+				},
+				target.as_image_copy(),
+				wgpu::Extent3d {
+					width: size.x,
+					height: size.y,
+					depth_or_array_layers: 1,
+				},
+			);
+			self.queue().submit([encoder.finish()]);
+			return rendered;
+		}
+
+		// Later content reading farther past the edges than a grown render holds leaves the scene to draw again, reading only what it holds
+		if apron.is_some() {
+			self.discard_scene(scene, images);
+			(scene, images, _) = self.draw_scene(draw, view, size, max_texture_size, 0);
+		}
+
+		let rendered = self.submit(&scene, images, max_texture_size, target, target_alpha, true);
 		// Once the render that draws it is submitted, the scene is free to reuse
 		self.canvas.spare_scenes.push(scene);
 		rendered
 	}
 
+	/// Draws the scene `draw` draws for a render of `size` placed by `view`, which renders its effects groups as they're drawn.
+	/// It stops at the first content reading what lies beneath it past its edges by at most `largest_apron` pixels, then returns how far past them all of it reads.
+	fn draw_scene(&mut self, draw: &mut dyn FnMut(&mut VelloSceneBuilder), view: Affine, size: UVec2, max_texture_size: u32, largest_apron: u32) -> (vello_gpu::Scene, Vec<SceneImage>, Option<u32>) {
+		let (width, height) = (size.x as u16, size.y as u16);
+		let mut scene = self.canvas.spare_scenes.pop().unwrap_or_else(|| vello_gpu::Scene::new(width, height));
+		scene.reset_and_resize(width, height);
+
+		let mut builder = VelloSceneBuilder::from_vello(scene, view, max_texture_size)
+			.with_effects_renderer(self)
+			.stopping_for_an_apron_up_to(largest_apron);
+		draw(&mut builder);
+		let apron = (!builder.drew_everything()).then(|| builder.backdrop_apron());
+		let (scene, images) = builder.finish();
+		(scene, images, apron)
+	}
+
+	/// Sets aside a drawn scene without rendering it, freeing the effects results it draws for reuse.
+	fn discard_scene(&mut self, scene: vello_gpu::Scene, images: Vec<SceneImage>) {
+		for image in images {
+			if let SceneImage::Rendered(texture) = image {
+				self.canvas.effect_textures.release(texture);
+			}
+		}
+		self.canvas.spare_scenes.push(scene);
+	}
+
 	/// Renders a drawn scene, with the images it draws, into `target`, a texture of the scene's size, in a single Vello GPU render.
-	fn submit(&mut self, scene: &vello_gpu::Scene, images: Vec<SceneImage>, max_texture_size: u32, target: &wgpu::Texture, target_alpha: TargetAlpha) -> Result<(), RenderError> {
-		let device = self.device;
+	/// The effects results it draws are freed for reuse after it, even if it fails when `release_failed`.
+	fn submit(&mut self, scene: &vello_gpu::Scene, images: Vec<SceneImage>, max_texture_size: u32, target: &wgpu::Texture, target_alpha: TargetAlpha, release_failed: bool) -> Result<(), RenderError> {
+		let device = self.device();
 		let (width, height) = (scene.width(), scene.height());
 		let size = UVec2::new(width as u32, height as u32);
 
 		// Locked from here to the submission, so drawing a scene doesn't hold up other uses of the queue
-		let queue = self.queue.lock();
+		let queue = self.queue().lock();
 
 		// Each render submits its own encoder, since Vello GPU stages its uploads for the next submission
 		let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("vello_gpu_render") });
 
 		// Supply the textures of the images the scene draws, under the IDs it drew them with
 		let mut texture_bindings = TextureBindings::new();
+		let mut held = Vec::new();
 		for (id, image) in images.iter().enumerate() {
-			if let Some(view) = self.canvas.images.prepare(device, &queue, &mut encoder, &self.renderer.alpha_conversion, image, max_texture_size) {
+			let view = match image {
+				SceneImage::Texture(source) => {
+					let premultiplied = self.executor.request_texture(UVec2::new(source.width(), source.height()));
+					let view = premultiplied.create_view(&wgpu::TextureViewDescriptor::default());
+					let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
+					self.renderer.alpha_conversion.premultiply(device, &mut encoder, &source_view, source.format().is_srgb(), &view);
+					held.push(premultiplied);
+					Some(view)
+				}
+				_ => self
+					.canvas
+					.images
+					.prepare(self.executor, &queue, &mut encoder, &mut self.canvas.effect_textures, self.renderer, image, max_texture_size, &mut held),
+			};
+
+			// Adjustments draw a copy of the texture they're carried out on
+			let view = match image {
+				SceneImage::Raster { raster, adjustments } if !adjustments.is_empty() => view.and_then(|_| {
+					let effects = (&self.renderer.effect_passes, &mut self.canvas.effect_textures);
+					self.canvas
+						.images
+						.prepare_adjusted(self.executor, &queue, effects, raster, adjustments, max_texture_size, self.renderer.precise_format, &mut held)
+				}),
+				_ => view,
+			};
+
+			if let Some(view) = view {
 				texture_bindings.insert(TextureId(id as u64), view);
 			}
 		}
 
 		// Vello GPU renders premultiplied, which is converted to straight alpha unless the target wants it premultiplied
 		let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
-		let premultiplied_view = match (target_alpha, &self.canvas.premultiplied_target) {
-			(TargetAlpha::Premultiplied, _) => target_view.clone(),
-			(TargetAlpha::Straight, Some(texture)) if texture.width() == size.x && texture.height() == size.y => texture.create_view(&wgpu::TextureViewDescriptor::default()),
-			(TargetAlpha::Straight, _) => {
-				let texture = create_texture(
-					device,
-					"vello_gpu_premultiplied_target",
-					size,
-					wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-				);
-				let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-				self.canvas.premultiplied_target = Some(texture);
-				view
-			}
+		let premultiplied_target = (target_alpha == TargetAlpha::Straight).then(|| self.executor.request_texture(size));
+		let premultiplied_view = match &premultiplied_target {
+			Some(texture) => texture.create_view(&wgpu::TextureViewDescriptor::default()),
+			None => target_view.clone(),
 		};
 		let target_init = TargetInit::Clear(ClearSettings::Viewport { color: peniko::Color::TRANSPARENT });
 
@@ -297,10 +391,12 @@ impl RenderContext<'_> {
 		queue.submit([encoder.finish()]);
 		drop((gpu, queue));
 
-		// Once the render that draws them is submitted, its effects results are free to reuse
-		for image in images {
-			if let SceneImage::Rendered(texture) = image {
-				self.canvas.effect_textures.release(texture);
+		// Once the render that draws them is submitted, its effects results are free to reuse, unless a failed render leaves them still to draw
+		if rendered.is_ok() || release_failed {
+			for image in images {
+				if let SceneImage::Rendered(texture) = image {
+					self.canvas.effect_textures.release(texture);
+				}
 			}
 		}
 
@@ -318,21 +414,77 @@ impl EffectsRenderer for RenderContext<'_> {
 		size: UVec2,
 		view: Affine,
 		effects: &Effects,
+		layers: &EffectLayers,
 		fill: f32,
+		opacity: f32,
 		effect_to_pixels: DAffine2,
+		frame: Option<graphic_types::resampling::EffectFrame>,
+		backdrop: Option<(&wgpu::Texture, Affine)>,
 		capture: Option<EffectCapture>,
+		draw_paint: &mut dyn FnMut(usize, &mut VelloSceneBuilder),
 		draw: &mut dyn FnMut(&mut VelloSceneBuilder),
-	) -> wgpu::Texture {
-		let content_texture = self.canvas.effect_textures.acquire(self.device, size, TEXTURE_FORMAT);
+	) -> Vec<(wgpu::Texture, BlendMode)> {
+		let content_texture = self.canvas.effect_textures.acquire(self.executor, size, self.renderer.precise_format);
 		self.render_area(draw, view, size, &content_texture, TargetAlpha::Premultiplied);
 
-		let effect_textures = &mut self.canvas.effect_textures;
-		let queue = self.queue.lock();
-		let result = (self.renderer.effect_passes).apply(self.device, &queue, effect_textures, &content_texture, effects, fill, effect_to_pixels.matrix2, capture);
-		effect_textures.release(content_texture);
+		// The effects' drawn paints, each rendered over the same pixels as the content
+		let paint_count = effects.operations().map(|operation| operation.drawn_paints().count()).sum();
+		let paint_textures: Vec<wgpu::Texture> = (0..paint_count)
+			.map(|index| {
+				let paint_texture = self.canvas.effect_textures.acquire(self.executor, size, self.renderer.precise_format);
+				self.render_area(&mut |scene| draw_paint(index, scene), view, size, &paint_texture, TargetAlpha::Premultiplied);
+				paint_texture
+			})
+			.collect();
 
-		result
+		let queue = self.queue().lock();
+		let effect_textures = &mut self.canvas.effect_textures;
+		let effect_passes = &self.renderer.effect_passes;
+		let results = effect_passes.apply(
+			self.executor,
+			&queue,
+			effect_textures,
+			&content_texture,
+			effects,
+			layers,
+			fill,
+			opacity,
+			effect_to_pixels,
+			frame,
+			&paint_textures,
+			backdrop,
+			capture,
+		);
+		effect_textures.release(content_texture);
+		paint_textures.into_iter().for_each(|paint_texture| effect_textures.release(paint_texture));
+
+		results
 	}
+
+	fn render_backdrop(&mut self, scene: &vello_gpu::Scene, images: &[SceneImage], max_texture_size: u32) -> Option<wgpu::Texture> {
+		let size = UVec2::new(scene.width() as u32, scene.height() as u32);
+		let backdrop = self.canvas.effect_textures.acquire(self.executor, size, self.renderer.precise_format);
+
+		// A failed render leaves the scene to go on drawing what it drew, so the results it draws stay in use
+		match self.submit(scene, images.to_vec(), max_texture_size, &backdrop, TargetAlpha::Premultiplied, false) {
+			Ok(()) => Some(backdrop),
+			Err(error) => {
+				log::error!("Vello GPU failed to render what lies beneath content reading it: {error}");
+				self.canvas.effect_textures.release(backdrop);
+				None
+			}
+		}
+	}
+}
+
+/// The widest apron of pixels past each edge that a render of `size` can grow by and still fit a texture of `max_size`.
+fn largest_apron(size: UVec2, max_size: u32) -> u32 {
+	max_size.saturating_sub(size.max_element()) / 2
+}
+
+/// The size of a render of `size` grown by an `apron` of pixels past each edge, or `None` without one or if it's too large for a texture of `max_size`.
+fn grown_render_size(size: UVec2, apron: u32, max_size: u32) -> Option<UVec2> {
+	(apron > 0 && apron <= largest_apron(size, max_size)).then(|| size + UVec2::splat(2 * apron))
 }
 
 /// Leaves `target` transparent.
@@ -342,106 +494,216 @@ fn clear(device: &wgpu::Device, queue: &Queue, target: &wgpu::Texture) {
 	queue.submit([encoder.finish()]);
 }
 
-/// Identifies the pixels behind an image texture: a blob of CPU pixels, or a GPU texture.
+/// Identifies the pixels behind an image texture: a blob of CPU pixels or a CPU raster.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum ImageKey {
 	Blob(u64),
 	Raster(u64),
-	Texture(wgpu::Texture),
 }
 
 /// A premultiplied copy of an image's pixels that Vello GPU samples as an external texture.
 struct ImageTexture {
-	texture: wgpu::Texture,
+	texture: TextureWeakRef,
 	last_used: u64,
 	/// The CPU raster pixels copied into the texture, which is freed once they're gone since they can't be drawn again.
 	raster: Option<WeakCPU>,
+	/// Copies with runs of adjustments carried out on them, one for each run the image is drawn with.
+	adjusted: Vec<AdjustedTexture>,
+	/// The raster's straight linear colors in 32-bit floats that adjustments are carried out from, kept while any adjusted copy is.
+	adjustment_source: Option<TextureWeakRef>,
 }
 
-/// The textures of the images recent renders drew, each freed once it goes unused for long enough.
+/// A copy of an image's texture with a run of adjustments carried out on it, made over for another run.
+struct AdjustedTexture {
+	texture: TextureWeakRef,
+	run_hash: u64,
+	last_used: u64,
+}
+
+/// The textures of the images recent renders drew, parked in the texture pool between renders.
 #[derive(Default)]
 struct ImageTextures {
 	textures: HashMap<ImageKey, ImageTexture>,
+	generator_tiles: HashMap<GeneratorTile, TextureWeakRef>,
 	render_count: u64,
 }
 
 impl ImageTextures {
-	/// A view of the premultiplied texture for `image`, uploading CPU pixels the first time they're drawn.
-	/// GPU textures are converted again at every render since the texture cache hands their textures out again with new contents.
+	/// A view of the premultiplied texture for `image`, uploading CPU pixels or rendering a generator's tile the first time they're drawn.
+	#[expect(clippy::too_many_arguments)]
 	fn prepare(
 		&mut self,
-		device: &wgpu::Device,
+		executor: &WgpuExecutor,
 		queue: &wgpu::Queue,
 		encoder: &mut wgpu::CommandEncoder,
-		alpha_conversion: &AlphaConversion,
+		effect_textures: &mut EffectTextures,
+		renderer: &VelloRenderer,
 		image: &SceneImage,
 		max_texture_size: u32,
+		held: &mut Vec<Texture>,
 	) -> Option<wgpu::TextureView> {
 		let key = match image {
 			SceneImage::Pixels(data) => ImageKey::Blob(data.data.id()),
-			SceneImage::Raster(raster) => ImageKey::Raster(raster.buffer_id()),
-			SceneImage::Texture(texture) => ImageKey::Texture((**texture).clone()),
+			SceneImage::Raster { raster, .. } => ImageKey::Raster(raster.buffer_id()),
+			SceneImage::GeneratorTile { pattern, tile } => {
+				let texture = match self.generator_tiles.get(tile).and_then(TextureWeakRef::upgrade) {
+					Some(texture) => texture,
+					None => {
+						let texture = GeneratorPasses::tile_texture(executor, GeneratorTile::SAMPLES);
+						let (corner, texel) = tile.corner_and_texel();
+						renderer.generator_passes.render_tile(executor, queue, encoder, held, &texture, pattern, corner, texel);
+						renderer.effect_passes.record_mipmaps(executor, encoder, effect_textures, &texture);
+						self.generator_tiles.insert(*tile, texture.downgrade());
+						texture
+					}
+				};
+				let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+				held.push(texture);
+				return Some(view);
+			}
 			// Effects results are premultiplied already
 			SceneImage::Rendered(texture) => return Some(texture.create_view(&wgpu::TextureViewDescriptor::default())),
+			SceneImage::Texture(_) => return None,
 		};
 
-		if !self.textures.contains_key(&key) {
-			let texture = match image {
-				SceneImage::Pixels(data) => {
-					if data.format != peniko::ImageFormat::Rgba8 {
-						log::error!("Unsupported image format {:?}", data.format);
-						return None;
+		let texture = match self.textures.get(&key).and_then(|image_texture| image_texture.texture.upgrade()) {
+			Some(texture) => texture,
+			None => {
+				let texture = match image {
+					SceneImage::Pixels(data) => {
+						if data.format != peniko::ImageFormat::Rgba8 {
+							log::error!("Unsupported image format {:?}", data.format);
+							return None;
+						}
+
+						upload_pixels(executor, queue, data.data.data(), data.width, data.height, data.alpha_type, max_texture_size)?
 					}
+					SceneImage::Raster { raster, .. } => {
+						let (pixels, width, height) = raster.to_flat_u8();
+						upload_pixels(executor, queue, &pixels, width, height, peniko::ImageAlphaType::Alpha, max_texture_size)?
+					}
+					SceneImage::Rendered(_) | SceneImage::Texture(_) | SceneImage::GeneratorTile { .. } => return None,
+				};
+				let raster = match image {
+					SceneImage::Raster { raster, .. } => Some(raster.downgrade()),
+					SceneImage::Pixels(_) | SceneImage::Texture(_) | SceneImage::Rendered(_) | SceneImage::GeneratorTile { .. } => None,
+				};
+				self.textures.insert(
+					key.clone(),
+					ImageTexture {
+						texture: texture.downgrade(),
+						last_used: 0,
+						raster,
+						adjusted: Vec::new(),
+						adjustment_source: None,
+					},
+				);
+				texture
+			}
+		};
 
-					upload_pixels(device, queue, data.data.data(), data.width, data.height, data.alpha_type, max_texture_size)?
-				}
-				SceneImage::Raster(raster) => {
-					let (pixels, width, height) = raster.to_flat_u8();
-					upload_pixels(device, queue, &pixels, width, height, peniko::ImageAlphaType::Alpha, max_texture_size)?
-				}
-				SceneImage::Rendered(_) => return None,
-				SceneImage::Texture(texture) => create_texture(
-					device,
-					"vello_gpu_premultiplied_image",
-					UVec2::new(texture.width(), texture.height()),
-					wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
-				),
-			};
-			let raster = match image {
-				SceneImage::Raster(raster) => Some(raster.downgrade()),
-				SceneImage::Pixels(_) | SceneImage::Texture(_) | SceneImage::Rendered(_) => None,
-			};
-			self.textures.insert(key.clone(), ImageTexture { texture, last_used: 0, raster });
+		self.textures.get_mut(&key)?.last_used = self.render_count;
+		let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+		held.push(texture);
+		Some(view)
+	}
+
+	/// A view of the copy of the texture of the `raster` already prepared, with the `run` of adjustments carried out on it, in the `precise_format`.
+	#[expect(clippy::too_many_arguments)]
+	fn prepare_adjusted(
+		&mut self,
+		executor: &WgpuExecutor,
+		queue: &wgpu::Queue,
+		effects: (&EffectPasses, &mut EffectTextures),
+		raster: &Raster<CPU>,
+		run: &[Adjustment],
+		max_texture_size: u32,
+		precise_format: wgpu::TextureFormat,
+		held: &mut Vec<Texture>,
+	) -> Option<wgpu::TextureView> {
+		let (effect_passes, effect_textures) = effects;
+		let run: Vec<&Adjustment> = run.iter().collect();
+		let run_hash = adjustment_run_hash(&run);
+		let render_count = self.render_count;
+		let image_texture = self.textures.get_mut(&ImageKey::Raster(raster.buffer_id()))?;
+		let image = image_texture.texture.upgrade()?;
+
+		// A run seen before has its copy
+		let seen = (image_texture.adjusted.iter_mut()).find(|copy| copy.run_hash == run_hash).and_then(|copy| {
+			copy.last_used = render_count;
+			copy.texture.upgrade()
+		});
+		if let Some(copy) = seen {
+			let view = copy.create_view(&wgpu::TextureViewDescriptor::default());
+			held.push(copy);
+			return Some(view);
+		}
+		image_texture.adjusted.retain(|copy| copy.run_hash != run_hash);
+
+		// A run that changes no color draws the texture itself
+		let prepared = effect_textures.prepare_adjustments(executor, queue, &run);
+		if prepared.is_empty() {
+			return Some(image.create_view(&wgpu::TextureViewDescriptor::default()));
 		}
 
-		let image_texture = self.textures.get_mut(&key)?;
-		image_texture.last_used = self.render_count;
-		let view = image_texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-		if let SceneImage::Texture(source) = image {
-			let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
-			alpha_conversion.premultiply(device, encoder, &source_view, source.format().is_srgb(), &view);
+		// A new run takes over the copy longest unused, as when dragging a slider makes a new run every render
+		let reusable = (image_texture.adjusted.iter().enumerate())
+			.filter(|(_, copy)| copy.last_used < render_count)
+			.min_by_key(|(_, copy)| copy.last_used)
+			.map(|(index, _)| index);
+		if let Some(index) = reusable {
+			image_texture.adjusted.swap_remove(index);
 		}
+		let copy = executor.request_texture_with_mips(UVec2::new(image.width(), image.height()), precise_format, image.mip_level_count());
 
+		// Adjusting the raster's own colors, rather than its 8-bit premultiplied texture, keeps faint colors from banding and steps landing as on the CPU
+		let source = match image_texture.adjustment_source.as_ref().and_then(TextureWeakRef::upgrade) {
+			Some(source) => Some(source),
+			None => {
+				let source = upload_adjustment_source(executor, queue, raster.data(), max_texture_size);
+				image_texture.adjustment_source = source.as_ref().map(Texture::downgrade);
+				source
+			}
+		};
+		let (source, straight_linear) = match &source {
+			Some(source) => (source, true),
+			None => (&image, false),
+		};
+
+		effect_passes.adjust_image(executor, queue, effect_textures, source, straight_linear, &prepared, &copy);
+		image_texture.adjusted.push(AdjustedTexture {
+			texture: copy.downgrade(),
+			run_hash,
+			last_used: render_count,
+		});
+
+		let view = copy.create_view(&wgpu::TextureViewDescriptor::default());
+		held.push(copy);
 		Some(view)
 	}
 
 	fn free_unused(&mut self) {
 		let render_count = self.render_count;
-		self.textures.retain(|key, image_texture| {
-			let unused_renders = render_count - image_texture.last_used;
-			match key {
-				// CPU pixels get a new blob ID at every render, so a blob this render didn't draw is unlikely to return
-				ImageKey::Blob(_) => unused_renders == 0,
-				ImageKey::Raster(_) => unused_renders == 0 || (unused_renders < UNUSED_IMAGE_RENDER_LIMIT && image_texture.raster.as_ref().is_some_and(WeakCPU::is_alive)),
-				ImageKey::Texture(_) => unused_renders < UNUSED_IMAGE_RENDER_LIMIT,
+		let kept = |key: &ImageKey, image_texture: &ImageTexture| match key {
+			// CPU pixels get a new blob ID at every render, so a blob this render didn't draw is unlikely to return
+			ImageKey::Blob(_) => image_texture.last_used == render_count,
+			ImageKey::Raster(_) => image_texture.last_used == render_count || image_texture.raster.as_ref().is_some_and(WeakCPU::is_alive),
+		};
+
+		self.textures.retain(|key, image_texture| kept(key, image_texture) && image_texture.texture.upgrade().is_some());
+		self.generator_tiles.retain(|_, texture| texture.upgrade().is_some());
+
+		self.textures.values_mut().for_each(|image_texture| {
+			image_texture.adjusted.retain(|copy| copy.texture.upgrade().is_some());
+			if image_texture.adjusted.is_empty() {
+				image_texture.adjustment_source = None;
 			}
 		});
 	}
 }
 
 /// Uploads CPU pixels as a premultiplied texture, downscaling them by a whole factor if they exceed `max_texture_size`.
-fn upload_pixels(device: &wgpu::Device, queue: &wgpu::Queue, pixels: &[u8], width: u32, height: u32, alpha_type: peniko::ImageAlphaType, max_texture_size: u32) -> Option<wgpu::Texture> {
+fn upload_pixels(executor: &WgpuExecutor, queue: &wgpu::Queue, pixels: &[u8], width: u32, height: u32, alpha_type: peniko::ImageAlphaType, max_texture_size: u32) -> Option<Texture> {
 	if width == 0 || height == 0 {
 		return None;
 	}
@@ -463,24 +725,14 @@ fn upload_pixels(device: &wgpu::Device, queue: &wgpu::Queue, pixels: &[u8], widt
 	// Box-average whole blocks of pixels down until both sides fit, which is exact to average since the pixels are premultiplied
 	let factor = image_downscale_factor(width, height, max_texture_size);
 	let (texture_width, texture_height) = image_texture_size(width, height, max_texture_size);
-	let pixels = if factor == 1 { premultiplied } else { box_downscale(&premultiplied, width, height, factor) };
+	let pixels = match factor {
+		1 => premultiplied,
+		_ => box_downscale(&premultiplied, width, height, factor).into_iter().map(|average| average.round() as u8).collect(),
+	};
 
 	// Each mipmap level halves the one before it, so a minified image averages its pixels rather than skipping over them
 	let level_count = texture_width.max(texture_height).ilog2() + 1;
-	let texture = device.create_texture(&wgpu::TextureDescriptor {
-		label: Some("vello_gpu_image"),
-		size: wgpu::Extent3d {
-			width: texture_width,
-			height: texture_height,
-			depth_or_array_layers: 1,
-		},
-		mip_level_count: level_count,
-		sample_count: 1,
-		dimension: wgpu::TextureDimension::D2,
-		format: TEXTURE_FORMAT,
-		usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-		view_formats: &[],
-	});
+	let texture = executor.request_texture_with_mips(UVec2::new(texture_width, texture_height), TEXTURE_FORMAT, level_count);
 
 	let (mut level_pixels, mut level_width, mut level_height) = (pixels, texture_width, texture_height);
 	for level in 0..level_count {
@@ -542,31 +794,90 @@ fn halve_for_mipmap(pixels: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u3
 	(output, half_width, half_height)
 }
 
-/// Averages each `factor` by `factor` block of RGBA8 pixels, letting blocks at the right and bottom edges average only the pixels they have.
-fn box_downscale(pixels: &[u8], width: u32, height: u32, factor: u32) -> Vec<u8> {
+/// Averages each `factor` by `factor` block of RGBA pixels, letting blocks at the right and bottom edges average only the pixels they have.
+fn box_downscale<Channel: Copy + Into<f32>>(pixels: &[Channel], width: u32, height: u32, factor: u32) -> Vec<f32> {
 	let (output_width, output_height) = (width.div_ceil(factor), height.div_ceil(factor));
 	let mut output = Vec::with_capacity((output_width * output_height * 4) as usize);
 
 	for output_y in 0..output_height {
 		for output_x in 0..output_width {
-			let mut sums = [0_u32; 4];
+			let mut sums = [0_f32; 4];
 			let mut count = 0;
 
 			for y in (output_y * factor)..((output_y + 1) * factor).min(height) {
 				for x in (output_x * factor)..((output_x + 1) * factor).min(width) {
 					let index = ((y * width + x) * 4) as usize;
-					for (sum, channel) in sums.iter_mut().zip(&pixels[index..index + 4]) {
-						*sum += *channel as u32;
+					for (sum, &channel) in sums.iter_mut().zip(&pixels[index..index + 4]) {
+						*sum += channel.into();
 					}
 					count += 1;
 				}
 			}
 
-			output.extend(sums.map(|sum| ((sum + count / 2) / count) as u8));
+			output.extend(sums.map(|sum| sum / count as f32));
 		}
 	}
 
 	output
+}
+
+/// Uploads a raster's straight linear colors as one level of 32-bit floats, the size [`upload_pixels`] makes them, so adjustments read the CPU's exact values.
+/// A raster too large for one texture is averaged down to fit on premultiplied gamma-encoded channels, as [`upload_pixels`] averages them.
+fn upload_adjustment_source(executor: &WgpuExecutor, queue: &wgpu::Queue, image: &Image<core_types::Color>, max_texture_size: u32) -> Option<Texture> {
+	let (width, height) = (image.width, image.height);
+	if width == 0 || height == 0 {
+		return None;
+	}
+
+	let factor = image_downscale_factor(width, height, max_texture_size);
+	let (texture_width, texture_height) = image_texture_size(width, height, max_texture_size);
+	let downscaled: Vec<f32>;
+	let texels: &[f32] = if factor == 1 {
+		bytemuck::cast_slice(&image.data)
+	} else {
+		let premultiplied: Vec<f32> = (image.data.iter())
+			.flat_map(|color| {
+				let [r, g, b, a] = color.to_gamma_srgb_channels();
+				[r * a, g * a, b * a, a]
+			})
+			.collect();
+		let averaged = box_downscale(&premultiplied, width, height, factor);
+		downscaled = (averaged.as_chunks::<4>().0.iter())
+			.flat_map(|&[r, g, b, a]| {
+				if a <= 0. {
+					return [0.; 4];
+				}
+				let color = core_types::Color::from_gamma_srgb_channels(r / a, g / a, b / a, a);
+				[color.r(), color.g(), color.b(), a]
+			})
+			.collect();
+		&downscaled
+	};
+	let format = wgpu::TextureFormat::Rgba32Float;
+
+	let size = wgpu::Extent3d {
+		width: texture_width,
+		height: texture_height,
+		depth_or_array_layers: 1,
+	};
+	let texture = executor.request_texture_with_format(UVec2::new(texture_width, texture_height), format);
+	queue.write_texture(
+		wgpu::TexelCopyTextureInfo {
+			texture: &texture,
+			mip_level: 0,
+			origin: wgpu::Origin3d::ZERO,
+			aspect: wgpu::TextureAspect::All,
+		},
+		bytemuck::cast_slice(texels),
+		wgpu::TexelCopyBufferLayout {
+			offset: 0,
+			bytes_per_row: Some(16 * texture_width),
+			rows_per_image: Some(texture_height),
+		},
+		size,
+	);
+
+	Some(texture)
 }
 
 fn clear_texture(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
@@ -586,23 +897,6 @@ fn clear_texture(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
 		occlusion_query_set: None,
 		multiview_mask: None,
 	});
-}
-
-fn create_texture(device: &wgpu::Device, label: &str, size: UVec2, usage: wgpu::TextureUsages) -> wgpu::Texture {
-	device.create_texture(&wgpu::TextureDescriptor {
-		label: Some(label),
-		size: wgpu::Extent3d {
-			width: size.x.max(1),
-			height: size.y.max(1),
-			depth_or_array_layers: 1,
-		},
-		mip_level_count: 1,
-		sample_count: 1,
-		dimension: wgpu::TextureDimension::D2,
-		format: TEXTURE_FORMAT,
-		usage,
-		view_formats: &[],
-	})
 }
 
 /// Full-target passes converting between straight and premultiplied alpha.

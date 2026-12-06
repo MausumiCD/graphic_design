@@ -1,7 +1,7 @@
 use crate::messages::portfolio::document::node_graph::utility_types::FrontendGraphDataType;
 use glam::{DVec2, IVec2};
 use graphene_std::{uuid::NodeId, vector::misc::dvec2_to_point};
-use kurbo::{BezPath, DEFAULT_ACCURACY, Line, Point, Shape};
+use kurbo::{BezPath, DEFAULT_ACCURACY, Line, ParamCurve, Point, Shape, Vec2};
 
 #[cfg_attr(feature = "wasm", derive(tsify::Tsify))]
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -125,23 +125,27 @@ fn thick_wire_spans_single_cell(output_position: DVec2, input_position: DVec2) -
 	(output_position.x - input_position.x).abs() < 1. && (output_position.y - input_position.y).abs() <= grid_spacing
 }
 
-/// The center line that cleaves a thick layer-stack wire. Its ends reach past the wire (1.5px toward the output
-/// connector and 2px toward the input) so the color runs through the full cleaved connector slots. Empty for other wires.
-pub fn build_thick_wire_center_line(output_position: DVec2, input_position: DVec2, vertical_out: bool, vertical_in: bool) -> BezPath {
+/// The center line that cleaves a thick layer-stack wire, following its path. Its ends reach past the wire (1.5px toward the
+/// output connector and 2px toward the input) so the color runs through the full cleaved connector slots. Empty for other wires.
+pub fn build_thick_wire_center_line(output_position: DVec2, input_position: DVec2, vertical_out: bool, vertical_in: bool, graph_wire_style: GraphWireStyle) -> BezPath {
 	if !(vertical_out && vertical_in) || thick_wire_spans_single_cell(output_position, input_position) {
 		return BezPath::new();
 	}
 
-	// The 8px wire trims 3px at each end; the center line trims less so it reaches further into the cleaved slots
-	let sign = (input_position.y - output_position.y).signum();
-	let output_trim = 1.5;
-	let input_trim = 1.;
-	let start = output_position + DVec2::new(0., output_trim * sign);
-	let end = input_position - DVec2::new(0., input_trim * sign);
+	let wire = build_vector_wire(output_position, input_position, true, true, graph_wire_style);
+	let (Some(start), Some(end)) = (wire.segments().next().map(|segment| segment.start()), wire.segments().last().map(|segment| segment.end())) else {
+		return BezPath::new();
+	};
 
+	// The 8px wire trims 3px at each end, so the center line reaches further out to trim 1.5px and 1px instead
+	let sign = (input_position.y - output_position.y).signum();
 	let mut center_line = BezPath::new();
-	center_line.move_to(dvec2_to_point(start));
-	center_line.line_to(dvec2_to_point(end));
+	center_line.move_to(start - Vec2::new(0., 1.5 * sign));
+	center_line.line_to(start);
+	for element in wire.elements().iter().skip(1) {
+		center_line.push(*element);
+	}
+	center_line.line_to(end + Vec2::new(0., 2. * sign));
 	center_line
 }
 
@@ -149,14 +153,14 @@ fn straight_wire_path(output_position: DVec2, input_position: DVec2, vertical_ou
 	let grid_spacing = 24;
 	let line_width = 2;
 
-	let in_x = input_position.x as i32;
-	let in_y = input_position.y as i32;
-	let out_x = output_position.x as i32;
-	let out_y = output_position.y as i32;
+	let in_x = input_position.x.floor() as i32;
+	let in_y = input_position.y.floor() as i32;
+	let out_x = output_position.x.floor() as i32;
+	let out_y = output_position.y.floor() as i32;
 
-	let mid_x = (in_x + out_x) / 2 + (((in_x + out_x) / 2) % grid_spacing);
-	let mid_y = (in_y + out_y) / 2 + (((in_y + out_y) / 2) % grid_spacing);
-	let mid_y_alternate = (in_y + in_y) / 2 - (((in_y + in_y) / 2) % grid_spacing);
+	let mid_x = (in_x + out_x).div_euclid(2) + (in_x + out_x).div_euclid(2).rem_euclid(grid_spacing);
+	let mid_y = (in_y + out_y).div_euclid(2) + (in_y + out_y).div_euclid(2).rem_euclid(grid_spacing);
+	let mid_y_alternate = in_y - in_y.rem_euclid(grid_spacing);
 
 	let x1 = out_x;
 	let x2 = out_x + grid_spacing;
@@ -575,4 +579,58 @@ fn straight_wire_to_bezpath(locations: Vec<IVec2>) -> BezPath {
 	}
 	path.line_to(to_point(*locations.last().unwrap()));
 	path
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use kurbo::{Affine, ParamCurveNearest};
+
+	#[test]
+	fn a_grid_aligned_wire_keeps_its_shape_when_moved_along_the_grid() {
+		let ends = [
+			(DVec2::new(120., 24.), DVec2::new(480., 96.), false, false),
+			(DVec2::new(-120., 48.), DVec2::new(240., -72.), false, false),
+			(DVec2::new(48., -8.), DVec2::new(48., 104.), true, true),
+			(DVec2::new(-312., 200.), DVec2::new(-24., 24.), true, false),
+			(DVec2::new(600., 24.), DVec2::new(-96., 48.), false, true),
+			(DVec2::new(130.5, 31.25), DVec2::new(-410.75, 77.5), false, false),
+		];
+		let shifts = [DVec2::new(-24. * 50., 24. * 37.), DVec2::new(24. * 13., -24. * 90.), DVec2::new(-24., -24.)];
+
+		for (output, input, vertical_out, vertical_in) in ends {
+			let wire = build_vector_wire(output, input, vertical_out, vertical_in, GraphWireStyle::GridAligned);
+			for shift in shifts {
+				let shifted = build_vector_wire(output + shift, input + shift, vertical_out, vertical_in, GraphWireStyle::GridAligned);
+				let moved = Affine::translate(Vec2::new(shift.x, shift.y)) * wire.clone();
+				assert_eq!(shifted, moved, "the wire from {output} to {input} should keep its shape when moved by {shift}");
+			}
+		}
+	}
+
+	#[test]
+	fn the_center_line_of_a_stack_wire_runs_inside_it() {
+		let ends = [
+			(DVec2::new(48., 12.), DVec2::new(48., 84.)),
+			(DVec2::new(240., 12.), DVec2::new(48., 132.)),
+			(DVec2::new(48., 0.), DVec2::new(0., 27.)),
+		];
+		let half_wire_width = 4.;
+
+		for (output, input) in ends {
+			for style in [GraphWireStyle::Direct, GraphWireStyle::GridAligned] {
+				let wire = build_vector_wire(output, input, true, true, style);
+				let center_line = build_thick_wire_center_line(output, input, true, true, style);
+
+				let samples = center_line.segments().flat_map(|segment| (0..=10).map(move |step| segment.eval(f64::from(step) / 10.)));
+				for sample in samples {
+					let distance = wire
+						.segments()
+						.map(|segment| segment.nearest(sample, DEFAULT_ACCURACY).distance_sq.sqrt())
+						.fold(f64::INFINITY, f64::min);
+					assert!(distance <= half_wire_width, "the center line from {output} to {input} drawn {style:?} leaves its wire at {sample:?}");
+				}
+			}
+		}
+	}
 }

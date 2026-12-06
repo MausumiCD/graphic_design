@@ -18,6 +18,32 @@ pub const MAX_KERNEL_REACH: usize = 24;
 /// The most times an image is halved for a blur, by which point it is one pixel across.
 const MAX_LEVELS: u32 = 16;
 
+/// How many passes after jump flooding to `reach` look for nearer seeds through the neighbors one chamfer step away, which settles the near misses within about 20 pixels.
+/// Since a chamfer length is the shortest path of such steps, a pixel whose neighbor along that path found the nearest seed finds it too.
+pub fn chamfer_passes(reach: f64) -> usize {
+	if reach > 16. { 4 } else { 2 }
+}
+
+/// The steps of a chamfer path (one pixel straight or diagonally, or a knight's move) by rows from the top, the order the GPU visits them in too.
+const CHAMFER_STEPS: [[i32; 2]; 16] = [
+	[-1, -2],
+	[1, -2],
+	[-2, -1],
+	[-1, -1],
+	[0, -1],
+	[1, -1],
+	[2, -1],
+	[-1, 0],
+	[1, 0],
+	[-2, 1],
+	[-1, 1],
+	[0, 1],
+	[1, 1],
+	[2, 1],
+	[-1, 2],
+	[1, 2],
+];
+
 /// A blur's kernel along one axis, sized in pixels.
 #[derive(Clone, Copy, Debug)]
 pub enum BlurKernel {
@@ -60,11 +86,10 @@ impl BlurKernel {
 				let reach = ((3. * sigma).ceil() as usize).min(MAX_KERNEL_REACH);
 				(0..=reach).map(|i| (-((i * i) as f64) / (2. * sigma * sigma)).exp()).collect()
 			}
-			// The texels at the ends weigh only the fraction of them the box covers, so the blur grows smoothly with its radius
 			Self::Box { radius } => {
 				let radius = radius / level_scale;
 				let reach = (radius.ceil() as usize).min(MAX_KERNEL_REACH);
-				(0..=reach).map(|i| (radius + 1. - i as f64).clamp(0., 1.)).collect()
+				(0..=reach).map(|i| box_weight(radius, i)).collect()
 			}
 			Self::Tent { radius } => {
 				let radius = radius / level_scale;
@@ -80,6 +105,22 @@ impl BlurKernel {
 		let total = weights[0] + 2. * weights[1..].iter().sum::<f64>();
 		weights.into_iter().map(|weight| weight / total).collect()
 	}
+}
+
+/// How much a box of half width `radius` weighs the texel `distance` from its center, before normalizing: all of it within the box,
+/// and at each end the fraction of it the box covers, so the blur grows smoothly with its radius.
+pub fn box_weight(radius: f64, distance: usize) -> f64 {
+	(radius + 1. - distance as f64).clamp(0., 1.)
+}
+
+/// The greatest channel value a variable box blur counts, past 1 to keep bright high dynamic range values, which `vello_masks.wgsl` matches.
+pub const VARIABLE_BOX_MAX_VALUE: f32 = 16.;
+
+/// How many steps from 0 to 1 a variable box blur counts each channel of an image of `pixels` in, up to [`VARIABLE_BOX_MAX_VALUE`].
+/// The GPU's running sums of those counts then stay exact in f32 digits (see `RUNNING_SUM_DIGIT` in `vello_masks.wgsl`): 2^12 up to 8192 by 8192 pixels, halving for each doubling past it.
+pub fn variable_box_scale(pixels: usize) -> f64 {
+	let pixel_bits = (pixels.max(1) as f64).log2().ceil();
+	2_f64.powf((38. - pixel_bits).clamp(0., 12.))
 }
 
 /// A pixel value the operations can weigh, sum, and compare: one coverage channel, or premultiplied color channels.
@@ -152,7 +193,7 @@ impl<T: Sample> Plane<T> {
 	}
 
 	/// The plane with its rows and columns swapped, so a horizontal operation can work vertically. O(width × height).
-	fn transposed(&self) -> Self {
+	pub(crate) fn transposed(&self) -> Self {
 		let mut transposed = Self::new(self.height, self.width);
 		fill_rows(&mut transposed.data, self.height, |x, row| {
 			row.iter_mut().enumerate().for_each(|(y, target)| *target = self.data[y * self.width + x]);
@@ -226,46 +267,48 @@ impl Plane<f32> {
 	}
 
 	/// Each pixel's least `distance` to a seed, given its offset from the seed and the seed's value, or infinity past `reach`.
-	/// Jump flooding finds them in a pass for each halving of a step that starts past `reach`, so farther pixels may find none. O(width × height × log(reach)).
-	fn jump_flood(&self, reach: f64, is_seed: impl Fn(f32) -> bool, distance: impl Fn([i32; 2], f32) -> f32 + Sync) -> Self {
+	/// Jump flooding finds them in a pass for each halving of a step that starts past `reach`, so farther pixels may find none.
+	/// Seeds of differing values leave near misses, mostly settled by two more halving passes and then those of [`chamfer_passes`] along the chamfer steps. O(width × height × log(reach)).
+	pub(crate) fn jump_flood(&self, reach: f64, is_seed: impl Fn(f32) -> bool, distance: impl Fn([i32; 2], f32) -> f32 + Sync) -> Self {
 		let mut nearest: Vec<Option<[i32; 2]>> = self.data.iter().map(|&value| is_seed(value).then_some([0, 0])).collect();
 
 		let (columns, rows) = (self.width as i32, self.height as i32);
 		// The offset runs from the seed to the pixel
 		let distance = |x: i32, y: i32, offset: [i32; 2]| distance(offset, self.data[((y - offset[1]) * columns + x - offset[0]) as usize]);
 
-		let mut step = (reach.clamp(0., (columns.max(rows)) as f64).ceil() as u32 + 1).next_power_of_two();
-		while step >= 1 {
-			let previous = nearest.clone();
-			let step_length = step as i32;
+		// The neighbors each pass looks at in the GPU's order: the eight a step away, then those one chamfer step away
+		let first_step = (reach.clamp(0., (columns.max(rows)) as f64).ceil() as u32 + 1).next_power_of_two() as i32;
+		let halvings = std::iter::successors(Some(first_step), |&step| (step > 1).then_some(step / 2)).chain([2, 1]);
+		let adjacent = CHAMFER_STEPS.iter().filter(|[x, y]| x.abs().max(y.abs()) == 1);
+		let around = |step: i32| adjacent.clone().map(|&[x, y]| [x * step, y * step]).collect::<Vec<_>>();
+		let passes = halvings.map(around).chain(std::iter::repeat_n(CHAMFER_STEPS.to_vec(), chamfer_passes(reach)));
 
-			// Each pixel keeps the nearest of the seeds that it and its eight neighbors a step away have found so far
+		for neighbors in passes {
+			let previous = nearest.clone();
+
+			// Each pixel keeps the nearest of the seeds that it and its neighbors have found so far
 			fill_rows(&mut nearest, self.width, |y, row| {
 				let y = y as i32;
 				for (x, best) in row.iter_mut().enumerate() {
 					let x = x as i32;
 					let mut best_distance = best.map_or(f32::INFINITY, |offset| distance(x, y, offset));
 
-					for neighbor_y in -1..=1 {
-						for neighbor_x in -1..=1 {
-							let (neighbor_x, neighbor_y) = (neighbor_x * step_length, neighbor_y * step_length);
-							let (from_x, from_y) = (x + neighbor_x, y + neighbor_y);
-							if from_x < 0 || from_y < 0 || from_x >= columns || from_y >= rows {
-								continue;
-							}
-							let Some([offset_x, offset_y]) = previous[(from_y * columns + from_x) as usize] else { continue };
+					for &[neighbor_x, neighbor_y] in &neighbors {
+						let (from_x, from_y) = (x + neighbor_x, y + neighbor_y);
+						if from_x < 0 || from_y < 0 || from_x >= columns || from_y >= rows {
+							continue;
+						}
+						let Some([offset_x, offset_y]) = previous[(from_y * columns + from_x) as usize] else { continue };
 
-							let candidate = [offset_x - neighbor_x, offset_y - neighbor_y];
-							let candidate_distance = distance(x, y, candidate);
-							if candidate_distance < best_distance {
-								*best = Some(candidate);
-								best_distance = candidate_distance;
-							}
+						let candidate = [offset_x - neighbor_x, offset_y - neighbor_y];
+						let candidate_distance = distance(x, y, candidate);
+						if candidate_distance < best_distance {
+							*best = Some(candidate);
+							best_distance = candidate_distance;
 						}
 					}
 				}
 			});
-			step /= 2;
 		}
 
 		let data = nearest
@@ -451,6 +494,77 @@ mod tests {
 			distances.data[63].is_infinite() || distances.data[63] == 63.,
 			"a pixel far past the reach finds no seed or the true one"
 		);
+	}
+
+	#[test]
+	fn distances_from_seeds_of_differing_values_are_exact_within_their_reach() {
+		// An antialiased disk whose edge pixels seed with head starts set by their coverage away from half, as a Soft Chisel bevel's do
+		let side = 40;
+		let disk = Plane {
+			width: side,
+			height: side,
+			data: (0..side * side)
+				.map(|index| {
+					let (x, y) = ((index % side) as f64 + 0.5 - 20.3, (index / side) as f64 + 0.5 - 19.6);
+					(12.5 - (x * x + y * y).sqrt()).clamp(0., 1.) as f32
+				})
+				.collect(),
+		};
+		let head_starts = disk.map(|alpha| ((alpha - 0.5) * 22.).max(0.));
+		let reach = 11.;
+
+		// O(n²) over the pixel pairs, small enough here
+		let exactly = |values: &Plane<f32>, distance: &dyn Fn([i32; 2], f32) -> Option<f32>| {
+			(0..side * side)
+				.map(|index| {
+					let (x, y) = ((index % side) as i32, (index / side) as i32);
+					let candidates = (0..side * side).filter_map(|from| {
+						let offset = [x - (from % side) as i32, y - (from / side) as i32];
+						distance(offset, values.data[from])
+					});
+					candidates.fold(f32::INFINITY, f32::min)
+				})
+				.collect::<Vec<_>>()
+		};
+
+		let found = head_starts.distances_through_seeds(reach);
+		let exact = exactly(&head_starts, &|offset, value| Some(chamfer_length(offset) + value));
+		let found_edges = disk.distances_to_silhouette(reach);
+		let exact_edges = exactly(&disk, &|offset, coverage| (coverage > 0.).then(|| chamfer_length(offset) + 1. - coverage));
+
+		for index in 0..side * side {
+			if exact[index] <= reach as f32 {
+				assert!(
+					(found.data[index] - exact[index]).abs() < 1e-4,
+					"pixel {index} lies {} from the seeds, not {}",
+					found.data[index],
+					exact[index]
+				);
+			}
+			if exact_edges[index] <= reach as f32 {
+				assert!(
+					(found_edges.data[index] - exact_edges[index]).abs() < 1e-4,
+					"pixel {index} lies {} from the edge, not {}",
+					found_edges.data[index],
+					exact_edges[index]
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn growing_the_outside_inward_covers_only_the_band_along_the_edges() {
+		let mut square = Plane::<f32>::new(21, 21);
+		for y in 2..19 {
+			square.data[y * 21 + 2..y * 21 + 19].fill(1.);
+		}
+		let inward = square.map(|coverage| 1. - coverage).grown(3.);
+		let at = |x: usize, y: usize| inward.data[y * 21 + x];
+
+		assert_eq!(at(2, 10), 1., "at the edge");
+		assert_eq!(at(4, 10), 1., "the band's full width in");
+		assert_eq!(at(5, 10), 0., "past the band's width");
+		assert_eq!(at(10, 10), 0., "deep inside");
 	}
 
 	#[test]

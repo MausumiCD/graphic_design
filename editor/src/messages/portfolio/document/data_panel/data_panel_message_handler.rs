@@ -7,16 +7,18 @@ use crate::messages::tool::tool_messages::tool_prelude::*;
 use crate::node_graph_executor::InspectedContext;
 use glam::{Affine2, DAffine2, Vec2};
 use graph_craft::document::NodeId;
+use graphene_std::WarpStyle;
 use graphene_std::animation::RealTimeMode;
 use graphene_std::blending::BlendMode;
 use graphene_std::color::SRGBA8;
 use graphene_std::core_types::misc::format_f64;
+use graphene_std::generator::Generator;
 use graphene_std::gradient::Gradient;
 use graphene_std::list::{INTERNAL_ATTRIBUTE_PREFIX, Item, List, NodeIdPath};
 use graphene_std::math::float_noise::round_away_float_noise;
 use graphene_std::raster::{
-	AdjustmentChannel, CellularDistanceFunction, CellularReturnType, DesaturateMethod, DomainWarpType, FractalType, HueSaturationRange, NoiseType, RedGreenBlue, RelativeAbsolute,
-	SelectiveColorChoice, TonalRange,
+	AdjustmentChannel, CellularDistanceFunction, CellularReturnType, DesaturateMethod, DomainWarpType, FractalType, HueSaturationRange, MandelbrotExterior, MandelbrotFractal, MandelbrotInterior,
+	NoiseType, RedGreenBlue, RelativeAbsolute, SelectiveColorChoice, TonalRange,
 };
 use graphene_std::raster_types::{CPU, GPU, Raster};
 use graphene_std::text::TextAlign;
@@ -32,7 +34,11 @@ use graphene_std::vector::style::{
 	DashPattern, FillChoice, GradientForm, GradientHueDirection, GradientInterpolation, GradientRamp, GradientSettings, GradientSpace, GradientSpread, StrokeAlign, StrokeCap, StrokeJoin,
 };
 use graphene_std::vector::{CurveType, Path, PointId, QRCodeErrorCorrectionLevel, SegmentId, Vector};
-use graphene_std::{Appearance, Artboard, Color, ContextFeatures, ContextOverrides, Cover, Coverage, Effect, EffectKind, Effects, GlowTechnique, Graphic};
+use graphene_std::{
+	Appearance, Artboard, BevelDirection, BevelStyle, BevelTechnique, BlendIfChannel, Color, ContextFeatures, ContextOverrides, Cover, Coverage, Effect, EffectKind, Effects, GlowSource,
+	GlowTechnique, Graphic, MaskMode, MinimumMaximumMode, NoiseDistribution,
+};
+use graphene_std::{DisplaceMode, RadialBlurMethod, WaveType};
 use kurbo::BezPath;
 use std::any::Any;
 use std::ops::Range;
@@ -394,6 +400,7 @@ macro_rules! inspectable_types {
 			List<Raster<GPU>>,
 			List<Color>,
 			List<Gradient>,
+			List<Generator>,
 			List<String>,
 			List<f64>,
 			List<i64>,
@@ -434,6 +441,9 @@ macro_rules! inspectable_types {
 			List<CellularDistanceFunction>,
 			List<CellularReturnType>,
 			List<DomainWarpType>,
+			List<MandelbrotFractal>,
+			List<MandelbrotExterior>,
+			List<MandelbrotInterior>,
 			List<RealTimeMode>,
 			List<GridType>,
 			List<GridTopology>,
@@ -450,6 +460,7 @@ macro_rules! inspectable_types {
 			Item<Raster<GPU>>,
 			Item<Color>,
 			Item<Gradient>,
+			Item<Generator>,
 			Item<String>,
 			Item<f64>,
 			Item<i64>,
@@ -490,6 +501,9 @@ macro_rules! inspectable_types {
 			Item<CellularDistanceFunction>,
 			Item<CellularReturnType>,
 			Item<DomainWarpType>,
+			Item<MandelbrotFractal>,
+			Item<MandelbrotExterior>,
+			Item<MandelbrotInterior>,
 			Item<RealTimeMode>,
 			Item<GridType>,
 			Item<GridTopology>,
@@ -896,6 +910,7 @@ impl TableItemLayout for Graphic {
 			Self::RasterGPU(item) => item.identifier(),
 			Self::Color(item) => item.identifier(),
 			Self::Gradient(item) => item.identifier(),
+			Self::Generator(item) => item.identifier(),
 			Self::Text(item) => item.identifier(),
 			Self::NoneList(list) => list.identifier(),
 			Self::GraphicList(list) => list.identifier(),
@@ -904,6 +919,7 @@ impl TableItemLayout for Graphic {
 			Self::RasterGPUList(list) => list.identifier(),
 			Self::ColorList(list) => list.identifier(),
 			Self::GradientList(list) => list.identifier(),
+			Self::GeneratorList(list) => list.identifier(),
 			Self::TextList(list) => list.identifier(),
 			Self::StrokeList(list) => list.identifier(),
 		}
@@ -921,6 +937,7 @@ impl TableItemLayout for Graphic {
 			Self::RasterGPU(item) => item.layout_with_breadcrumb(data),
 			Self::Color(item) => item.layout_with_breadcrumb(data),
 			Self::Gradient(item) => item.layout_with_breadcrumb(data),
+			Self::Generator(item) => item.layout_with_breadcrumb(data),
 			Self::Text(item) => item.layout_with_breadcrumb(data),
 			Self::NoneList(list) => list.layout_with_breadcrumb(data),
 			Self::GraphicList(list) => list.layout_with_breadcrumb(data),
@@ -929,6 +946,7 @@ impl TableItemLayout for Graphic {
 			Self::RasterGPUList(list) => list.layout_with_breadcrumb(data),
 			Self::ColorList(list) => list.layout_with_breadcrumb(data),
 			Self::GradientList(list) => list.layout_with_breadcrumb(data),
+			Self::GeneratorList(list) => list.layout_with_breadcrumb(data),
 			Self::TextList(list) => list.layout_with_breadcrumb(data),
 			Self::StrokeList(list) => list.layout_with_breadcrumb(data),
 		}
@@ -1252,13 +1270,26 @@ macro_rules! impl_table_item_layout_for_choice_enum {
 impl_table_item_layout_for_choice_enum!(
 	BlendMode,
 	Cover,
+	BevelDirection,
+	BevelTechnique,
+	BevelStyle,
+	RadialBlurMethod,
+	WarpStyle,
+	WaveType,
+	DisplaceMode,
+	BlendIfChannel,
 	EffectKind,
+	Generator,
+	GlowSource,
+	MaskMode,
+	MinimumMaximumMode,
 	GradientForm,
 	GradientSpread,
 	GradientSpace,
 	GradientHueDirection,
 	GradientInterpolation,
 	GlowTechnique,
+	NoiseDistribution,
 	StrokeJoin,
 	StrokeAlign,
 	StrokeCap,
@@ -1283,6 +1314,9 @@ impl_table_item_layout_for_choice_enum!(
 	CellularDistanceFunction,
 	CellularReturnType,
 	DomainWarpType,
+	MandelbrotFractal,
+	MandelbrotExterior,
+	MandelbrotInterior,
 	RealTimeMode,
 	GridType,
 	GridTopology,
@@ -1400,9 +1434,11 @@ macro_rules! known_item_types {
 			List<Raster<GPU>>,
 			List<Color>,
 			List<Gradient>,
+			List<Generator>,
 			List<String>,
 			List<f64>,
 			Gradient,
+			Generator,
 			Color,
 			NodeId,
 			DAffine2,
@@ -1427,6 +1463,17 @@ macro_rules! known_item_types {
 			Effects,
 			Effect,
 			EffectKind,
+			GlowSource,
+			MaskMode,
+			MinimumMaximumMode,
+			BevelStyle,
+			BevelDirection,
+			BevelTechnique,
+			RadialBlurMethod,
+			WarpStyle,
+			WaveType,
+			DisplaceMode,
+			BlendIfChannel,
 			DashPattern,
 			BoxCorners,
 			TransferCurve,
@@ -1437,6 +1484,7 @@ macro_rules! known_item_types {
 			GradientHueDirection,
 			GradientInterpolation,
 			GlowTechnique,
+			NoiseDistribution,
 			StrokeJoin,
 			StrokeAlign,
 			StrokeCap,
@@ -1462,6 +1510,9 @@ macro_rules! known_item_types {
 			CellularDistanceFunction,
 			CellularReturnType,
 			DomainWarpType,
+			MandelbrotFractal,
+			MandelbrotExterior,
+			MandelbrotInterior,
 			RealTimeMode,
 			GridType,
 			GridTopology,

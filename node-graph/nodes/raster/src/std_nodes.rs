@@ -1,18 +1,16 @@
-use crate::adjustments::{CellularDistanceFunction, CellularReturnType, DomainWarpType, FractalType, NoiseType};
+use crate::adjustments::{CellularDistanceFunction, CellularReturnType, DomainWarpType, FractalType, MandelbrotExterior, MandelbrotFractal, MandelbrotInterior, NoiseType};
 use core_types::ATTR_TRANSFORM;
 use core_types::color::Color;
-use core_types::color::{Alpha, AlphaMut, LinearChannel, Luminance, RGBMut};
-use core_types::context::{Ctx, ExtractFootprint};
+use core_types::color::{AlphaMut, LinearChannel, Luminance, RGBMut};
+use core_types::context::Ctx;
 use core_types::list::Item;
 use core_types::math::bbox::Bbox;
 use core_types::transform::Transform;
 use dyn_any::DynAny;
 use glam::{DAffine2, DVec2, UVec2};
 use graphene_resource::Resource;
-use graphic_types::generator::{GeneratorPattern, NoiseSettings};
+use graphic_types::generator::{Generator, MandelbrotSettings, NoiseSettings};
 use raster_kernels::evaluate_raster_effects;
-use raster_kernels::generators::render_pattern;
-use raster_types::parallel_rows::fill_rows;
 use raster_types::{Bitmap, BitmapMut};
 use raster_types::{CPU, Raster};
 use raster_types::{Image, ImageError};
@@ -120,55 +118,6 @@ fn channels_to_image(
 	Ok(Item::from_parts(Raster::new_cpu(image), attributes))
 }
 
-#[node_macro::node(category("Raster"), icon("NodeMask"), memoize)]
-fn mask(
-	_: impl Ctx,
-	/// The image to be masked.
-	image: Item<Raster<CPU>>,
-	/// The stencil to be used for masking.
-	#[expose]
-	stencil: Item<Raster<CPU>>,
-) -> Item<Raster<CPU>> {
-	let image = evaluate_raster_effects(image);
-	let stencil = evaluate_raster_effects(stencil);
-
-	// An absent stencil arrives as the default empty raster, leaving the image unmasked
-	if stencil.element().width == 0 || stencil.element().height == 0 {
-		return image;
-	}
-	let stencil_size = DVec2::new(stencil.element().width as f64, stencil.element().height as f64);
-
-	let mut row = image;
-	let image_size = DVec2::new(row.element().width as f64, row.element().height as f64);
-	let stencil_transform: DAffine2 = stencil.attribute_cloned_or_default(ATTR_TRANSFORM);
-
-	if stencil_transform.matrix2.determinant() == 0. {
-		return row;
-	}
-
-	// Transforms a point from the background image to the foreground image
-	let transform_attribute: DAffine2 = row.attribute_cloned_or_default(ATTR_TRANSFORM);
-	let bg_to_fg = transform_attribute * DAffine2::from_scale(1. / image_size);
-	let stencil_transform_inverse = stencil_transform.inverse();
-
-	let width = row.element().width as usize;
-	let stencil_image = stencil.element();
-	fill_rows(&mut row.element_mut().data_mut().data, width, |y, pixels| {
-		for (x, image_pixel) in pixels.iter_mut().enumerate() {
-			let image_point = DVec2::new(x as f64, y as f64);
-			let mask_point = bg_to_fg.transform_point2(image_point);
-			let local_mask_point = stencil_transform_inverse.transform_point2(mask_point);
-			let mask_point = stencil_transform.transform_point2(local_mask_point.clamp(DVec2::ZERO, DVec2::ONE));
-			let mask_point = (DAffine2::from_scale(stencil_size) * stencil_transform.inverse()).transform_point2(mask_point);
-
-			let mask_pixel = stencil_image.sample(mask_point);
-			*image_pixel = image_pixel.multiplied_alpha(mask_pixel.l().cast_linear_channel());
-		}
-	});
-
-	row
-}
-
 #[node_macro::node(category(""))]
 fn extend_image_to_bounds(_: impl Ctx, image: Item<Raster<CPU>>, bounds: Item<DAffine2>) -> Result<Item<Raster<CPU>>, (Item<Raster<CPU>>, ImageError)> {
 	let image = evaluate_raster_effects(image);
@@ -251,12 +200,11 @@ fn image(
 }
 
 /// Generates customizable procedural noise patterns.
-#[node_macro::node(category("Raster"), icon("NodeNoisePattern"))]
+#[node_macro::node(category("Raster"), icon("NodeNoisePattern"), version(3))]
 #[allow(clippy::too_many_arguments)]
 fn noise_pattern(
-	ctx: impl ExtractFootprint + Ctx,
+	_: impl Ctx,
 	_primary: (),
-	#[default(true)] clip: Item<bool>,
 	#[hard(0..)] seed: Item<i64>,
 	#[widget(ParsedWidgetOverride::Custom = "noise_inspector_scale")]
 	#[default(10.)]
@@ -286,82 +234,89 @@ fn noise_pattern(
 	#[widget(ParsedWidgetOverride::Custom = "noise_inspector_cellular_jitter")]
 	#[default(1.)]
 	cellular_jitter: Item<f64>,
-) -> Result<Item<Raster<CPU>>, ImageError> {
-	let (clip, seed, scale, domain_warp_amplitude) = (*clip.element(), *seed.element(), *scale.element(), *domain_warp_amplitude.element());
-	let (fractal_octaves, fractal_lacunarity, fractal_gain) = (*fractal_octaves.element(), *fractal_lacunarity.element(), *fractal_gain.element());
-	let (fractal_weighted_strength, fractal_ping_pong_strength, cellular_jitter) = (*fractal_weighted_strength.element(), *fractal_ping_pong_strength.element(), *cellular_jitter.element());
-	let (noise_type, domain_warp_type, fractal_type) = (noise_type.into_element(), domain_warp_type.into_element(), fractal_type.into_element());
-	let (cellular_distance_function, cellular_return_type) = (cellular_distance_function.into_element(), cellular_return_type.into_element());
+) -> Item<Generator> {
+	let settings = NoiseSettings {
+		seed: seed.into_element(),
+		scale: scale.into_element(),
+		noise_type: noise_type.into_element(),
+		domain_warp_type: domain_warp_type.into_element(),
+		domain_warp_amplitude: domain_warp_amplitude.into_element(),
+		fractal_type: fractal_type.into_element(),
+		fractal_octaves: fractal_octaves.into_element(),
+		fractal_lacunarity: fractal_lacunarity.into_element(),
+		fractal_gain: fractal_gain.into_element(),
+		fractal_weighted_strength: fractal_weighted_strength.into_element(),
+		fractal_ping_pong_strength: fractal_ping_pong_strength.into_element(),
+		cellular_distance_function: cellular_distance_function.into_element(),
+		cellular_return_type: cellular_return_type.into_element(),
+		cellular_jitter: cellular_jitter.into_element(),
+	};
 
-	let footprint = ctx.footprint();
-	let viewport_bounds = footprint.viewport_bounds_in_local_space();
-
-	let mut size = viewport_bounds.size();
-	let mut offset = viewport_bounds.start;
-	if clip {
-		// TODO: Remove "clip" entirely (and its arbitrary 100x100 clipping square) once we have proper resolution-aware layer clipping
-		const CLIPPING_SQUARE_SIZE: f64 = 100.;
-		let image_bounds = Bbox::from_transform(DAffine2::from_scale(DVec2::splat(CLIPPING_SQUARE_SIZE))).to_axis_aligned_bbox();
-		let intersection = viewport_bounds.intersect(&image_bounds);
-
-		offset = (intersection.start - image_bounds.start).max(DVec2::ZERO);
-		size = intersection.size();
-	}
-
-	// If the image would not be visible, return an empty image
-	if size.x <= 0. || size.y <= 0. {
-		return Ok(Item::default());
-	}
-
-	let transform = DAffine2::from_translation(offset) * DAffine2::from_scale(size);
-
-	let footprint_scale = footprint.scale();
-	let width = (size.x * footprint_scale.x) as u32;
-	let height = (size.y * footprint_scale.y) as u32;
-
-	let noise = GeneratorPattern::Noise(NoiseSettings {
-		seed,
-		scale,
-		noise_type,
-		domain_warp_type,
-		domain_warp_amplitude,
-		fractal_type,
-		fractal_octaves,
-		fractal_lacunarity,
-		fractal_gain,
-		fractal_weighted_strength,
-		fractal_ping_pong_strength,
-		cellular_distance_function,
-		cellular_return_type,
-		cellular_jitter,
-	});
-	let image = render_pattern(&noise, [offset, offset + size], width, height)?;
-
-	Ok(Item::new_from_element(Raster::new_cpu(image)).with_attribute(ATTR_TRANSFORM, transform))
+	let mut generator = Item::new_from_element(Generator::Noise);
+	settings.stamp(&mut generator);
+	generator
 }
 
-#[node_macro::node(category("Raster"), icon("NodeMandelbrot"))]
-fn mandelbrot(ctx: impl ExtractFootprint + Send) -> Result<Item<Raster<CPU>>, ImageError> {
-	let footprint = ctx.footprint();
-	let viewport_bounds = footprint.viewport_bounds_in_local_space();
+/// Generates a Mandelbrot-style fractal filling the plane, as brightness for a 'Gradient Map' node to color. The origin is the complex plane's, where the Mandelbrot set's main body lies just left of it.
+#[node_macro::node(category("Raster"), icon("NodeMandelbrot"), version(3))]
+#[allow(clippy::too_many_arguments)]
+fn mandelbrot(
+	_: impl Ctx,
+	_primary: (),
+	/// Which fractal is iterated, the Mandelbrot set or one of its variations.
+	fractal: Item<MandelbrotFractal>,
+	/// What the brightness outside the set comes from.
+	exterior: Item<MandelbrotExterior>,
+	/// What the brightness inside the set comes from.
+	interior: Item<MandelbrotInterior>,
+	/// How many tendrils or rays appear for each turn around the set with the Tendrils or Rays exterior, or around each bulb's center with the Rays interior.
+	#[widget(ParsedWidgetOverride::Custom = "mandelbrot_inspector_frequency")]
+	#[default(1)]
+	#[hard(1..64)]
+	frequency: Item<i64>,
+	/// How many units span one unit of the complex plane. The Mandelbrot set is about 2.5 of the plane's units across.
+	#[default(100.)]
+	#[hard(0..)]
+	scale: Item<f64>,
+	/// The most iterations before a point counts as inside the set. Higher values resolve finer detail along its edge, especially when zoomed in, but take longer to render.
+	#[default(256)]
+	#[hard(1..10000)]
+	iterations: Item<i64>,
+	/// The exponent each iteration raises a point's value to, which changes the fractal's shape. Powers that aren't integers tear the set along a seam, and render more slowly when zoomed in far.
+	#[default(2.)]
+	#[hard(1..32)]
+	#[soft(2..8)]
+	power: Item<f64>,
+	/// How far the slice through the fractal turns from the Mandelbrot end, the selected fractal's own set at 0%, to the Julia end, the Julia set chosen by the Julia Slice at 100%, passing through hybrid shapes between them.
+	#[name("Mandelbrot-to-Julia")]
+	#[unit("%")]
+	#[range]
+	#[hard(0..100)]
+	mandelbrot_to_julia: Item<f64>,
+	/// Which slice of the fractal the Mandelbrot end shows, chosen by where each point's orbit starts. Moved off the origin, it bends the selected fractal's set away from its classic shape. Its effect fades out as Mandelbrot-to-Julia rises.
+	#[widget(ParsedWidgetOverride::Custom = "mandelbrot_inspector_mandelbrot_slice")]
+	mandelbrot_slice: Item<DVec2>,
+	/// Which slice of the fractal the Julia end shows, chosen by the point added each iteration. A point of the selected fractal's set gives that point's Julia set, and points near the set's edge often give intricate ones. Its effect fades in as Mandelbrot-to-Julia rises.
+	#[widget(ParsedWidgetOverride::Custom = "mandelbrot_inspector_julia_slice")]
+	#[default(-0.8, 0.156)]
+	julia_slice: Item<DVec2>,
+) -> Item<Generator> {
+	let settings = MandelbrotSettings {
+		fractal: fractal.into_element(),
+		exterior: exterior.into_element(),
+		interior: interior.into_element(),
+		frequency: frequency.into_element(),
+		scale: scale.into_element(),
+		iterations: iterations.into_element(),
+		power: power.into_element(),
+		mandelbrot_to_julia: mandelbrot_to_julia.into_element(),
+		mandelbrot_slice: mandelbrot_slice.into_element(),
+		julia_slice: julia_slice.into_element(),
+	};
 
-	let image_bounds = Bbox::from_transform(DAffine2::IDENTITY).to_axis_aligned_bbox();
-	let intersection = viewport_bounds.intersect(&image_bounds);
-	let size = intersection.size();
-
-	let offset = (intersection.start - image_bounds.start).max(DVec2::ZERO);
-
-	// If the image would not be visible, return an empty image
-	if size.x <= 0. || size.y <= 0. {
-		return Ok(Item::default());
-	}
-
-	let scale = footprint.scale();
-	let width = (size.x * scale.x) as u32;
-	let height = (size.y * scale.y) as u32;
-	let image = render_pattern(&GeneratorPattern::Mandelbrot, [offset, offset + size], width, height)?;
-
-	Ok(Item::new_from_element(Raster::new_cpu(image)).with_attribute(ATTR_TRANSFORM, DAffine2::from_translation(offset) * DAffine2::from_scale(size)))
+	let mut generator = Item::new_from_element(Generator::Mandelbrot);
+	settings.stamp(&mut generator);
+	generator
 }
 
 #[cfg(test)]
@@ -370,7 +325,7 @@ mod tests {
 
 	#[test]
 	fn channels_stay_aligned_when_effects_grow_only_one() {
-		use graphic_types::{Effect, EffectOperation, stamp_effect};
+		use graphic_types::{Effect, EffectOperation, Graphic, stamp_effect};
 
 		let gray = |value: f32| {
 			let image = Image::new(8, 8, Color::from_rgbaf32_unchecked(value, value, value, 1.));
@@ -382,6 +337,7 @@ mod tests {
 		stamp_effect(
 			&mut red,
 			Effect::new(&EffectOperation::Blur {
+				radius_mask: Graphic::default(),
 				radius: 1.,
 				box_blur: false,
 				gamma: false,

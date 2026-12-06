@@ -5,10 +5,11 @@ use graph_craft::application_io::{PlatformApplicationIo, PlatformEditorApi};
 use graph_craft::document::value::RenderOutput;
 use graph_craft::proto::{NodeConstructor, TypeErasedBox};
 use graphene_animation::AnimationCurve;
-use graphene_std::GlowTechnique;
+use graphene_std::WarpStyle;
 use graphene_std::animation::RealTimeMode;
 use graphene_std::any::DynAnyNode;
 use graphene_std::brush::Stroke;
+use graphene_std::generator::Generator;
 use graphene_std::gradient::Gradient;
 use graphene_std::list::{AttributeValueDyn, Bundle, Item, List, ListDyn, NodeIdPath};
 #[cfg(feature = "gpu")]
@@ -28,6 +29,8 @@ use graphene_std::vector::misc::{
 use graphene_std::vector::style::{DashPattern, GradientForm, GradientHueDirection, GradientInterpolation, GradientSpace, GradientSpread, StrokeAlign, StrokeCap, StrokeJoin};
 use graphene_std::vector::{QRCodeErrorCorrectionLevel, Vector, VectorModification};
 use graphene_std::{Artboard, Context, Graphic, NodeIO, NodeIOTypes, ProtoNodeIdentifier, concrete, fn_type};
+use graphene_std::{BevelDirection, BevelStyle, BevelTechnique, BlendIfChannel, GlowSource, GlowTechnique, MaskMode, MinimumMaximumMode, NoiseDistribution};
+use graphene_std::{DisplaceMode, RadialBlurMethod, WaveType};
 use node_registry_macros::async_node;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -57,6 +60,7 @@ fn node_registry() -> HashMap<ProtoNodeIdentifier, HashMap<NodeIOTypes, NodeCons
 		async_node!(graphene_core::memo::MemoizeNode<_, _>, input: Context, fn_params: [Context => List<Raster<CPU>>]),
 		async_node!(graphene_core::memo::MemoizeNode<_, _>, input: Context, fn_params: [Context => List<Color>]),
 		async_node!(graphene_core::memo::MemoizeNode<_, _>, input: Context, fn_params: [Context => List<Gradient>]),
+		async_node!(graphene_core::memo::MemoizeNode<_, _>, input: Context, fn_params: [Context => List<Generator>]),
 		async_node!(graphene_core::memo::MemoizeNode<_, _>, input: Context, fn_params: [Context => List<String>]),
 		async_node!(graphene_core::memo::MemoizeNode<_, _>, input: Context, fn_params: [Context => Item<NodeIdPath>]),
 		async_node!(graphene_core::memo::MemoizeNode<_, _>, input: Context, fn_params: [Context => List<f64>]),
@@ -77,6 +81,7 @@ fn node_registry() -> HashMap<ProtoNodeIdentifier, HashMap<NodeIOTypes, NodeCons
 		async_node!(graphene_core::memo::MemoizeNode<_, _>, input: Context, fn_params: [Context => Item<Raster<GPU>>]),
 		async_node!(graphene_core::memo::MemoizeNode<_, _>, input: Context, fn_params: [Context => Item<Color>]),
 		async_node!(graphene_core::memo::MemoizeNode<_, _>, input: Context, fn_params: [Context => Item<Gradient>]),
+		async_node!(graphene_core::memo::MemoizeNode<_, _>, input: Context, fn_params: [Context => Item<Generator>]),
 		async_node!(graphene_core::memo::MemoizeNode<_, _>, input: Context, fn_params: [Context => Item<DashPattern>]),
 		async_node!(graphene_core::memo::MemoizeNode<_, _>, input: Context, fn_params: [Context => Item<BoxCorners>]),
 		async_node!(graphene_core::memo::MemoizeNode<_, _>, input: Context, fn_params: [Context => Item<TransferCurve>]),
@@ -150,14 +155,24 @@ fn node_registry() -> HashMap<ProtoNodeIdentifier, HashMap<NodeIOTypes, NodeCons
 			)
 		};
 	}
+	// Keeps an adapter row under the identifier the preprocessor names it by and repeats it under the adapter node's own identifier,
+	// which the new compiler selects by signature
+	macro_rules! also_under_own_identifier {
+		($module:ident, $row:expr) => {{
+			let row: (ProtoNodeIdentifier, NodeConstructor, NodeIOTypes) = $row;
+			let own = (graphene_core::ops::$module::IDENTIFIER, row.1, row.2.clone());
+			[row, own]
+		}};
+	}
 	// A conversion row registered under the same `input_adapter<$element>` identifier so a convertible-but-not-identical
 	// ranked wire can feed an `Item<$element>` connector, converting each element via `Into`
 	macro_rules! input_adapter_row {
 		(from_element: $from:ty, element: $element:ty) => {{
-			let entries: Vec<(ProtoNodeIdentifier, NodeConstructor, NodeIOTypes)> = vec![
-				input_adapter_row!(node: IntoItemNode, from: Item<$from>, to: Item<$element>, element: $element),
-				input_adapter_row!(node: IntoListNode, from: List<$from>, to: List<$element>, element: $element),
-			];
+			let entries: Vec<(ProtoNodeIdentifier, NodeConstructor, NodeIOTypes)> = [
+				also_under_own_identifier!(into_item, input_adapter_row!(node: IntoItemNode, from: Item<$from>, to: Item<$element>, element: $element)),
+				also_under_own_identifier!(into_list, input_adapter_row!(node: IntoListNode, from: List<$from>, to: List<$element>, element: $element)),
+			]
+			.concat();
 			entries
 		}};
 		(node: $node:ident, from: $from:ty, to: $to:ty, element: $element:ty) => {
@@ -249,7 +264,7 @@ fn node_registry() -> HashMap<ProtoNodeIdentifier, HashMap<NodeIOTypes, NodeCons
 			let mut entries: Vec<(ProtoNodeIdentifier, NodeConstructor, NodeIOTypes)> = Vec::new();
 			$(
 				entries.extend(input_adapter_node!(element: $element));
-				entries.push(item_to_list_node!(element: $element));
+				entries.extend(also_under_own_identifier!(item_to_list, item_to_list_node!(element: $element)));
 			)*
 			entries
 		}};
@@ -287,6 +302,18 @@ fn node_registry() -> HashMap<ProtoNodeIdentifier, HashMap<NodeIOTypes, NodeCons
 				AdjustmentChannel,
 				HueSaturationRange,
 				GlowTechnique,
+				GlowSource,
+				MaskMode,
+				MinimumMaximumMode,
+				BevelStyle,
+				BevelDirection,
+				BevelTechnique,
+				NoiseDistribution,
+				RadialBlurMethod,
+				WarpStyle,
+				WaveType,
+				DisplaceMode,
+				BlendIfChannel,
 				Stroke,
 				ScaleType,
 				ReferencePoint,
@@ -297,6 +324,9 @@ fn node_registry() -> HashMap<ProtoNodeIdentifier, HashMap<NodeIOTypes, NodeCons
 				CellularDistanceFunction,
 				CellularReturnType,
 				DomainWarpType,
+				MandelbrotFractal,
+				MandelbrotExterior,
+				MandelbrotInterior,
 				RealTimeMode,
 				GridType,
 				GridTopology,
@@ -320,6 +350,7 @@ fn node_registry() -> HashMap<ProtoNodeIdentifier, HashMap<NodeIOTypes, NodeCons
 		Graphic,
 		Color,
 		Gradient,
+		Generator,
 		String,
 		f64,
 		DVec2,
@@ -338,9 +369,10 @@ fn node_registry() -> HashMap<ProtoNodeIdentifier, HashMap<NodeIOTypes, NodeCons
 	// Type-erased rows for the `ListDyn` connectors (`Read Attribute`, `Count`): any `List` wire erases its element type
 	macro_rules! list_dyn_rows {
 		($($element:ty),* $(,)?) => {{
-			let entries: Vec<(ProtoNodeIdentifier, NodeConstructor, NodeIOTypes)> = vec![
-				$(input_adapter_node!(name: "input_adapter", from: List<$element>, to: ListDyn, element: ListDyn),)*
-			];
+			let entries: Vec<(ProtoNodeIdentifier, NodeConstructor, NodeIOTypes)> = [
+				$(also_under_own_identifier!(into, input_adapter_node!(name: "input_adapter", from: List<$element>, to: ListDyn, element: ListDyn)),)*
+			]
+			.concat();
 			entries
 		}};
 	}
@@ -352,6 +384,7 @@ fn node_registry() -> HashMap<ProtoNodeIdentifier, HashMap<NodeIOTypes, NodeCons
 		Raster<CPU>,
 		Color,
 		Gradient,
+		Generator,
 		f64,
 		i64,
 		bool,
@@ -372,8 +405,8 @@ fn node_registry() -> HashMap<ProtoNodeIdentifier, HashMap<NodeIOTypes, NodeCons
 		($($element:ty),* $(,)?) => {{
 			let mut entries: Vec<(ProtoNodeIdentifier, NodeConstructor, NodeIOTypes)> = Vec::new();
 			$(
-				entries.push(bundle_node!(element: $element));
-				entries.push(unbundle_node!(element: $element));
+				entries.extend(also_under_own_identifier!(bundle, bundle_node!(element: $element)));
+				entries.extend(also_under_own_identifier!(unbundle, unbundle_node!(element: $element)));
 			)*
 			entries
 		}};
@@ -392,6 +425,7 @@ fn node_registry() -> HashMap<ProtoNodeIdentifier, HashMap<NodeIOTypes, NodeCons
 		String,
 		Color,
 		Gradient,
+		Generator,
 		Artboard,
 	));
 	#[cfg(feature = "gpu")]
@@ -432,10 +466,11 @@ fn node_registry() -> HashMap<ProtoNodeIdentifier, HashMap<NodeIOTypes, NodeCons
 	// Each item moves inside its matching variant, attributes and all, rather than mapping only its element.
 	macro_rules! embed_adapter_row {
 		(from_element: $from:ty, element: $element:ty) => {{
-			let entries: Vec<(ProtoNodeIdentifier, NodeConstructor, NodeIOTypes)> = vec![
-				input_adapter_row!(node: EmbedItemNode, from: Item<$from>, to: Item<$element>, element: $element),
-				input_adapter_row!(node: EmbedListNode, from: List<$from>, to: List<$element>, element: $element),
-			];
+			let entries: Vec<(ProtoNodeIdentifier, NodeConstructor, NodeIOTypes)> = [
+				also_under_own_identifier!(embed_item, input_adapter_row!(node: EmbedItemNode, from: Item<$from>, to: Item<$element>, element: $element)),
+				also_under_own_identifier!(embed_list, input_adapter_row!(node: EmbedListNode, from: List<$from>, to: List<$element>, element: $element)),
+			]
+			.concat();
 			entries
 		}};
 	}
@@ -443,6 +478,7 @@ fn node_registry() -> HashMap<ProtoNodeIdentifier, HashMap<NodeIOTypes, NodeCons
 	// This is what lets a paint list zip element-wise against the content it paints.
 	node_types.extend(embed_adapter_row!(from_element: Color, element: Graphic));
 	node_types.extend(embed_adapter_row!(from_element: Gradient, element: Graphic));
+	node_types.extend(embed_adapter_row!(from_element: Generator, element: Graphic));
 	node_types.extend(embed_adapter_row!(from_element: String, element: Graphic));
 	node_types.extend(embed_adapter_row!(from_element: Vector, element: Graphic));
 	node_types.extend(embed_adapter_row!(from_element: Raster<CPU>, element: Graphic));
@@ -451,10 +487,11 @@ fn node_registry() -> HashMap<ProtoNodeIdentifier, HashMap<NodeIOTypes, NodeCons
 	// The `Convert`-based counterpart of `input_adapter_row!`, for casts the std `Into` trait cannot express
 	macro_rules! convert_adapter_node {
 		(from_element: $from:ty, element: $element:ty) => {{
-			let entries: Vec<(ProtoNodeIdentifier, NodeConstructor, NodeIOTypes)> = vec![
-				input_adapter_row!(node: ConvertItemNode, from: Item<$from>, to: Item<$element>, element: $element),
-				input_adapter_row!(node: ConvertListNode, from: List<$from>, to: List<$element>, element: $element),
-			];
+			let entries: Vec<(ProtoNodeIdentifier, NodeConstructor, NodeIOTypes)> = [
+				also_under_own_identifier!(convert_item, input_adapter_row!(node: ConvertItemNode, from: Item<$from>, to: Item<$element>, element: $element)),
+				also_under_own_identifier!(convert_list, input_adapter_row!(node: ConvertListNode, from: List<$from>, to: List<$element>, element: $element)),
+			]
+			.concat();
 			entries
 		}};
 	}
@@ -476,13 +513,19 @@ fn node_registry() -> HashMap<ProtoNodeIdentifier, HashMap<NodeIOTypes, NodeCons
 	// The sanctioned attribute value conversions: an Item wire's elements box per cell, while a List wire boxes whole as one value
 	macro_rules! attribute_value_node {
 		(Item<$element:ty>) => {
-			input_adapter_row!(node: ItemToAttributeValueNode, from: Item<$element>, to: Item<AttributeValueDyn>, element: AttributeValueDyn)
+			also_under_own_identifier!(
+				item_to_attribute_value,
+				input_adapter_row!(node: ItemToAttributeValueNode, from: Item<$element>, to: Item<AttributeValueDyn>, element: AttributeValueDyn)
+			)
 		};
 		(List<$element:ty>) => {
-			input_adapter_row!(node: ListToAttributeValueNode, from: List<$element>, to: Item<AttributeValueDyn>, element: AttributeValueDyn)
+			also_under_own_identifier!(
+				list_to_attribute_value,
+				input_adapter_row!(node: ListToAttributeValueNode, from: List<$element>, to: Item<AttributeValueDyn>, element: AttributeValueDyn)
+			)
 		};
 	}
-	let attribute_value_rows: Vec<(ProtoNodeIdentifier, NodeConstructor, NodeIOTypes)> = vec![
+	let attribute_value_rows: Vec<(ProtoNodeIdentifier, NodeConstructor, NodeIOTypes)> = [
 		attribute_value_node!(Item<f64>),
 		attribute_value_node!(Item<i64>),
 		attribute_value_node!(Item<bool>),
@@ -500,13 +543,15 @@ fn node_registry() -> HashMap<ProtoNodeIdentifier, HashMap<NodeIOTypes, NodeCons
 		attribute_value_node!(List<String>),
 		attribute_value_node!(List<Color>),
 		attribute_value_node!(List<Gradient>),
+		attribute_value_node!(List<Generator>),
 		attribute_value_node!(List<Vector>),
 		attribute_value_node!(List<Raster<CPU>>),
 		#[cfg(feature = "gpu")]
 		attribute_value_node!(List<Raster<GPU>>),
 		attribute_value_node!(List<Graphic>),
 		attribute_value_node!(List<Artboard>),
-	];
+	]
+	.concat();
 	node_types.extend(attribute_value_rows);
 	// Whole-List Transform companion rows: a rank-1 content wire composes the matrix onto every item
 	macro_rules! transform_list_node {
@@ -528,6 +573,7 @@ fn node_registry() -> HashMap<ProtoNodeIdentifier, HashMap<NodeIOTypes, NodeCons
 		transform_list_node!(element: Raster<GPU>),
 		transform_list_node!(element: Color),
 		transform_list_node!(element: Gradient),
+		transform_list_node!(element: Generator),
 	];
 	node_types.extend(transform_list_rows);
 	let mut map: HashMap<ProtoNodeIdentifier, HashMap<NodeIOTypes, NodeConstructor>> = HashMap::new();

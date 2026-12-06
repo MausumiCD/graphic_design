@@ -4,8 +4,9 @@ use core_types::list::Item;
 use core_types::math::bbox::AxisAlignedBbox;
 use core_types::transform::{Footprint, RenderQuality, Transform};
 use core_types::{CloneVarArgs, Context, Ctx, ExtractAll, ExtractAnimationTime, ExtractPointerPosition, ExtractRealTime, Generations, NodeError, OwnedContextImpl, Poll};
-use glam::{DAffine2, DVec2, IVec2, UVec2};
+use glam::{DAffine2, DVec2, I64Vec2, UVec2};
 use graph_craft::document::value::{RenderOutput, RenderOutputType};
+use graphic_types::raster_types::{Texture, TextureWeakRef};
 use rendering::{RenderOutputType as RenderOutputTypeRequest, RenderParams};
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -14,13 +15,14 @@ use vector_types::vector::style::RenderMode;
 use wgpu_executor::WgpuExecutor;
 
 pub const TILE_SIZE: u32 = 256;
-pub const MAX_CACHE_MEMORY_BYTES: usize = 512 * 1024 * 1024;
+const MAX_CACHE_KEYS: usize = 8;
 const BYTES_PER_PIXEL: usize = 4;
 
+/// A tile in the grid laid out in device pixels from the document's origin, which deep zoom puts too far away to count in 32 bits.
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
 pub struct TileCoord {
-	pub x: i32,
-	pub y: i32,
+	pub x: i64,
+	pub y: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -28,8 +30,14 @@ pub struct CachedRegion {
 	pub output: Poll<RenderOutput>,
 	pub size: UVec2,
 	pub tiles: Vec<TileCoord>,
-	last_access: u64,
-	memory_size: usize,
+}
+
+#[derive(Debug)]
+struct ParkedRegion {
+	metadata: Poll<rendering::RenderMetadata>,
+	texture: TextureWeakRef,
+	size: UVec2,
+	tiles: Vec<TileCoord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
@@ -107,10 +115,8 @@ impl TileCache {
 
 #[derive(Default, Debug)]
 struct TileCacheImpl {
-	regions: Vec<CachedRegion>,
-	timestamp: u64,
-	total_memory: usize,
-	cache_key: CacheKey,
+	keys: Vec<(CacheKey, Vec<ParkedRegion>)>,
+	view: Vec<Texture>,
 }
 
 #[derive(Debug, Clone)]
@@ -126,10 +132,10 @@ pub struct CacheQuery {
 
 fn bounds_to_tiles(bounds: &AxisAlignedBbox) -> Vec<TileCoord> {
 	let tile_size = TILE_SIZE as f64;
-	let tile_start_x = (bounds.start.x / tile_size).floor() as i32;
-	let tile_start_y = (bounds.start.y / tile_size).floor() as i32;
-	let tile_end_x = (bounds.end.x / tile_size).ceil() as i32;
-	let tile_end_y = (bounds.end.y / tile_size).ceil() as i32;
+	let tile_start_x = (bounds.start.x / tile_size).floor() as i64;
+	let tile_start_y = (bounds.start.y / tile_size).floor() as i64;
+	let tile_end_x = (bounds.end.x / tile_size).ceil() as i64;
+	let tile_end_y = (bounds.end.y / tile_size).ceil() as i64;
 
 	let mut tiles = Vec::new();
 	for y in tile_start_y..tile_end_y {
@@ -162,25 +168,37 @@ fn tiles_bounds(tiles: &[TileCoord]) -> AxisAlignedBbox {
 
 impl TileCacheImpl {
 	fn query(&mut self, viewport_bounds: &AxisAlignedBbox, cache_key: &CacheKey, max_region_size: u32) -> CacheQuery {
-		if &self.cache_key != cache_key {
-			self.invalidate_all();
-			self.cache_key = cache_key.clone();
-		}
+		let regions = match self.keys.iter().position(|(key, _)| key == cache_key) {
+			Some(index) => self.keys.remove(index).1,
+			None => Vec::new(),
+		};
+		self.keys.insert(0, (cache_key.clone(), regions));
+		self.keys.truncate(MAX_CACHE_KEYS);
 
 		let required_tiles = bounds_to_tiles(viewport_bounds);
 		let required_tile_set: HashSet<_> = required_tiles.iter().cloned().collect();
 		let mut cached_regions = Vec::new();
 		let mut covered_tiles = HashSet::new();
+		let mut view = Vec::new();
 
-		for region in &mut self.regions {
+		self.keys[0].1.retain(|region| {
+			let Some(texture) = region.texture.upgrade() else { return false };
 			let region_tiles: HashSet<_> = region.tiles.iter().cloned().collect();
 			if region_tiles.iter().any(|t| required_tile_set.contains(t)) {
-				region.last_access = self.timestamp;
-				self.timestamp += 1;
-				cached_regions.push(region.clone());
+				view.push(texture.clone());
+				cached_regions.push(CachedRegion {
+					output: region.metadata.clone().map(|metadata| RenderOutput {
+						data: RenderOutputType::Texture(texture),
+						metadata,
+					}),
+					size: region.size,
+					tiles: region.tiles.clone(),
+				});
 				covered_tiles.extend(region_tiles);
 			}
-		}
+			true
+		});
+		self.view = view;
 
 		let missing_tiles: Vec<_> = required_tiles.into_iter().filter(|t| !covered_tiles.contains(t)).collect();
 		let missing_regions = group_into_regions(&missing_tiles, max_region_size);
@@ -188,29 +206,24 @@ impl TileCacheImpl {
 	}
 
 	fn store_regions(&mut self, new_regions: Vec<CachedRegion>) {
-		for mut region in new_regions {
-			region.last_access = self.timestamp;
-			self.timestamp += 1;
-			self.total_memory += region.memory_size;
-			self.regions.push(region);
-		}
-		self.evict_until_under_budget();
-	}
+		let Some((_, regions)) = self.keys.first_mut() else { return };
+		for region in new_regions {
+			let output = match &region.output {
+				Poll::Final(output) | Poll::Partial(output) => output,
+				Poll::Fallback(boxed) => &boxed.0,
+				Poll::Pending | Poll::Error(_) => continue,
+			};
+			let RenderOutputType::Texture(texture) = &output.data else { continue };
+			let texture = texture.clone();
 
-	fn evict_until_under_budget(&mut self) {
-		while self.total_memory > MAX_CACHE_MEMORY_BYTES && !self.regions.is_empty() {
-			if let Some((oldest_idx, _)) = self.regions.iter().enumerate().min_by_key(|(_, r)| r.last_access) {
-				let removed = self.regions.remove(oldest_idx);
-				self.total_memory = self.total_memory.saturating_sub(removed.memory_size);
-			} else {
-				break;
-			}
+			regions.push(ParkedRegion {
+				metadata: region.output.map(|output| output.metadata),
+				texture: texture.downgrade(),
+				size: region.size,
+				tiles: region.tiles,
+			});
+			self.view.push(texture);
 		}
-	}
-
-	fn invalidate_all(&mut self) {
-		self.regions.clear();
-		self.total_memory = 0;
 	}
 }
 
@@ -227,7 +240,7 @@ fn tile_rectangles(tiles: &[TileCoord]) -> Vec<RenderRegion> {
 	sorted.dedup();
 
 	// Each row's runs of adjacent tiles, as their row and first and last columns
-	let mut runs: Vec<(i32, i32, i32)> = Vec::new();
+	let mut runs: Vec<(i64, i64, i64)> = Vec::new();
 	for tile in sorted {
 		match runs.last_mut() {
 			Some((row, _, last)) if *row == tile.y && *last + 1 == tile.x => *last = tile.x,
@@ -236,7 +249,7 @@ fn tile_rectangles(tiles: &[TileCoord]) -> Vec<RenderRegion> {
 	}
 
 	// The top and bottom rows of the rectangle each run of columns extends, which closes once a row lacks that run
-	let mut open: HashMap<(i32, i32), (i32, i32)> = HashMap::new();
+	let mut open: HashMap<(i64, i64), (i64, i64)> = HashMap::new();
 	let mut rectangles = Vec::new();
 	for (row, first, last) in runs {
 		match open.get_mut(&(first, last)) {
@@ -371,6 +384,13 @@ fn render_output_cache(
 
 	// Outputs too large for one texture (in practice, large exports) are assembled on the CPU, which only works in native builds
 	if physical_resolution.x > max_texture_size || physical_resolution.y > max_texture_size {
+		if cfg!(target_family = "wasm") {
+			return Poll::error(format!(
+				"At {}×{} pixels, this render exceeds the {max_texture_size} pixel width and height limit of the browser's GPU. Try a smaller size, or use the desktop app.",
+				physical_resolution.x, physical_resolution.y
+			));
+		}
+
 		let output = render_regions_to_buffer(
 			&viewport_bounds_device,
 			|ctx| data.eval(&ctx),
@@ -456,11 +476,11 @@ fn render_missing_region<F>(
 where
 	F: Fn(Context<'static>) -> Poll<Item<RenderOutput>>,
 {
-	let min_tile = region.tiles.iter().fold(IVec2::new(i32::MAX, i32::MAX), |acc, t| acc.min(IVec2::new(t.x, t.y)));
-	let max_tile = region.tiles.iter().fold(IVec2::new(i32::MIN, i32::MIN), |acc, t| acc.max(IVec2::new(t.x, t.y)));
+	let min_tile = region.tiles.iter().fold(I64Vec2::MAX, |acc, t| acc.min(I64Vec2::new(t.x, t.y)));
+	let max_tile = region.tiles.iter().fold(I64Vec2::MIN, |acc, t| acc.max(I64Vec2::new(t.x, t.y)));
 
-	let tile_count = (max_tile - min_tile) + IVec2::ONE;
-	let region_pixel_size = (tile_count * TILE_SIZE as i32).as_uvec2();
+	let tile_count = (max_tile - min_tile) + I64Vec2::ONE;
+	let region_pixel_size = (tile_count * TILE_SIZE as i64).as_uvec2();
 
 	let tile_global_offset = min_tile.as_dvec2() * TILE_SIZE as f64 + *viewport_origin_offset;
 	let region_transform = DAffine2::from_translation(-tile_global_offset) * *viewport_transform;
@@ -482,8 +502,6 @@ where
 		output,
 		size: region_pixel_size,
 		tiles: region.tiles.clone(),
-		last_access: 0,
-		memory_size: (region_pixel_size.x * region_pixel_size.y) as usize * BYTES_PER_PIXEL,
 	}
 }
 
@@ -560,30 +578,29 @@ struct RegionPlacement {
 }
 
 fn region_placement(region: &CachedRegion, device_origin_offset: &DVec2, output_resolution: UVec2) -> Option<RegionPlacement> {
-	let min_tile = region.tiles.iter().fold(IVec2::new(i32::MAX, i32::MAX), |acc, t| acc.min(IVec2::new(t.x, t.y)));
+	let min_tile = region.tiles.iter().fold(I64Vec2::MAX, |acc, t| acc.min(I64Vec2::new(t.x, t.y)));
 
 	// Convert global tile position to physical pixel offset in the output texture
-	let offset_pixels = min_tile * TILE_SIZE as i32 + device_origin_offset.round().as_ivec2();
+	let offset_pixels = min_tile * TILE_SIZE as i64 + device_origin_offset.round().as_i64vec2();
 
-	let (source_x, destination_x, width) = if offset_pixels.x >= 0 {
-		(0, offset_pixels.x as u32, region.size.x.min(output_resolution.x.saturating_sub(offset_pixels.x as u32)))
-	} else {
-		let skip = (-offset_pixels.x) as u32;
-		(skip, 0, region.size.x.saturating_sub(skip).min(output_resolution.x))
-	};
-
-	let (source_y, destination_y, height) = if offset_pixels.y >= 0 {
-		(0, offset_pixels.y as u32, region.size.y.min(output_resolution.y.saturating_sub(offset_pixels.y as u32)))
-	} else {
-		let skip = (-offset_pixels.y) as u32;
-		(skip, 0, region.size.y.saturating_sub(skip).min(output_resolution.y))
-	};
+	let (source_x, destination_x, width) = span_placement(offset_pixels.x, region.size.x, output_resolution.x);
+	let (source_y, destination_y, height) = span_placement(offset_pixels.y, region.size.y, output_resolution.y);
 
 	(width > 0 && height > 0).then_some(RegionPlacement {
 		source: UVec2::new(source_x, source_y),
 		destination: UVec2::new(destination_x, destination_y),
 		size: UVec2::new(width, height),
 	})
+}
+
+/// Along one axis, where the part of a region starting `offset` pixels into the output lands: its start within the region, its start within the output, and its length.
+fn span_placement(offset: i64, region_length: u32, output_length: u32) -> (u32, u32, u32) {
+	let (region_length, output_length) = (region_length as i64, output_length as i64);
+
+	let start = offset.clamp(0, output_length);
+	let end = (offset + region_length).clamp(start, output_length);
+
+	((start - offset).clamp(0, region_length) as u32, start as u32, (end - start) as u32)
 }
 
 /// Renders an output too large for one texture into RGBA8 pixels on the CPU, rendering one region at a time and copying it in, so only one region's texture is in use at a time.
@@ -690,5 +707,157 @@ mod tests {
 			let size = tiles_bounds(&region.tiles).size() / TILE_SIZE as f64;
 			assert_eq!(region.tiles.len(), (size.x * size.y) as usize);
 		}
+	}
+
+	#[test]
+	fn regions_far_from_the_document_origin_fill_the_output() {
+		let resolution = UVec2::new(1000, 800);
+
+		// The document's origin billions, then trillions, of pixels from the view, as deep zoom places it
+		for device_origin_offset in [DVec2::new(-3e9 + 0.25, 5e9), DVec2::new(1e13, -7e12 - 0.5)] {
+			let viewport_bounds = AxisAlignedBbox {
+				start: -device_origin_offset,
+				end: resolution.as_dvec2() - device_origin_offset,
+			};
+
+			// The regions' placements don't overlap, so they fill the output exactly when their areas add up to its own
+			let mut covered = 0;
+			for region in group_into_regions(&bounds_to_tiles(&viewport_bounds), 4096) {
+				let region = CachedRegion {
+					output: Poll::Pending,
+					size: tiles_bounds(&region.tiles).size().as_uvec2(),
+					tiles: region.tiles,
+				};
+				if let Some(placement) = region_placement(&region, &device_origin_offset, resolution) {
+					covered += placement.size.x as u64 * placement.size.y as u64;
+				}
+			}
+			assert_eq!(covered, resolution.x as u64 * resolution.y as u64, "with the document's origin offset by {device_origin_offset}");
+		}
+	}
+
+	fn texture(device: &wgpu::Device) -> Texture {
+		device
+			.create_texture(&wgpu::TextureDescriptor {
+				label: None,
+				size: wgpu::Extent3d {
+					width: 1,
+					height: 1,
+					depth_or_array_layers: 1,
+				},
+				mip_level_count: 1,
+				sample_count: 1,
+				dimension: wgpu::TextureDimension::D2,
+				format: wgpu::TextureFormat::Rgba8Unorm,
+				usage: wgpu::TextureUsages::COPY_SRC,
+				view_formats: &[],
+			})
+			.into()
+	}
+
+	fn view(column: i64) -> AxisAlignedBbox {
+		let start = DVec2::new(column as f64, 0.) * TILE_SIZE as f64;
+		AxisAlignedBbox {
+			start,
+			end: start + DVec2::splat(2. * TILE_SIZE as f64),
+		}
+	}
+
+	fn zoom(zoom: u64) -> CacheKey {
+		CacheKey { zoom, ..Default::default() }
+	}
+
+	fn show(cache: &TileCache, device: &wgpu::Device, view: &AxisAlignedBbox, key: &CacheKey) -> (Vec<Texture>, Vec<Texture>) {
+		let query = cache.query(view, key, 4096);
+		let reused = query
+			.cached_regions
+			.iter()
+			.filter_map(|region| match &region.output {
+				Poll::Final(RenderOutput {
+					data: RenderOutputType::Texture(texture),
+					..
+				}) => Some(texture.clone()),
+				_ => None,
+			})
+			.collect();
+
+		let rendered: Vec<_> = query.missing_regions.iter().map(|_| texture(device)).collect();
+		let regions = query.missing_regions.into_iter().zip(&rendered).map(|(region, texture)| CachedRegion {
+			output: Poll::Final(RenderOutput {
+				data: RenderOutputType::Texture(texture.clone()),
+				metadata: Default::default(),
+			}),
+			size: tiles_bounds(&region.tiles).size().as_uvec2(),
+			tiles: region.tiles,
+		});
+		cache.store_regions(regions.collect());
+
+		(reused, rendered)
+	}
+
+	#[test]
+	fn regions_out_of_view_are_held_weakly_and_those_in_view_strongly() {
+		let Some(context) = futures::executor::block_on(wgpu_executor::WgpuContext::new()) else { return };
+		let cache = TileCache::default();
+
+		let mut pool = Vec::new();
+		for column in [0, 4, 8, 12] {
+			pool.extend(show(&cache, &context.device, &view(column), &zoom(1)).1);
+
+			let (in_view, out_of_view) = pool.split_last().unwrap();
+			assert!(in_view.is_shared());
+			assert!(out_of_view.iter().all(|texture| !texture.is_shared() && texture.is_weakly_shared()));
+		}
+	}
+
+	#[test]
+	fn a_parked_region_back_in_view_is_reused() {
+		let Some(context) = futures::executor::block_on(wgpu_executor::WgpuContext::new()) else { return };
+		let cache = TileCache::default();
+
+		let (_, parked) = show(&cache, &context.device, &view(0), &zoom(1));
+		show(&cache, &context.device, &view(4), &zoom(1));
+
+		assert_eq!(show(&cache, &context.device, &view(0), &zoom(1)), (parked, Vec::new()));
+	}
+
+	#[test]
+	fn a_parked_region_the_pool_evicted_is_rendered_again() {
+		let Some(context) = futures::executor::block_on(wgpu_executor::WgpuContext::new()) else { return };
+		let cache = TileCache::default();
+
+		let (_, evicted) = show(&cache, &context.device, &view(0), &zoom(1));
+		show(&cache, &context.device, &view(4), &zoom(1));
+		drop(evicted);
+
+		let (reused, rendered) = show(&cache, &context.device, &view(0), &zoom(1));
+		assert!(reused.is_empty());
+		assert_eq!(rendered.len(), 1);
+	}
+
+	#[test]
+	fn the_regions_of_an_earlier_cache_key_are_reused_on_returning_to_it() {
+		let Some(context) = futures::executor::block_on(wgpu_executor::WgpuContext::new()) else { return };
+		let cache = TileCache::default();
+
+		let (_, parked) = show(&cache, &context.device, &view(0), &zoom(1));
+		show(&cache, &context.device, &view(0), &zoom(2));
+
+		assert_eq!(show(&cache, &context.device, &view(0), &zoom(1)), (parked, Vec::new()));
+	}
+
+	#[test]
+	fn the_regions_of_cache_keys_older_than_the_most_recent_ones_are_released() {
+		let Some(context) = futures::executor::block_on(wgpu_executor::WgpuContext::new()) else { return };
+		let cache = TileCache::default();
+
+		let (_, oldest) = show(&cache, &context.device, &view(0), &zoom(0));
+		for key in 1..MAX_CACHE_KEYS as u64 {
+			show(&cache, &context.device, &view(0), &zoom(key));
+		}
+		assert!(oldest[0].is_weakly_shared());
+
+		show(&cache, &context.device, &view(0), &zoom(MAX_CACHE_KEYS as u64));
+		assert!(!oldest[0].is_weakly_shared());
 	}
 }
